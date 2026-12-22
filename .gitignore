@@ -1,0 +1,19 @@
+# builds
+bin/
+obj/
+*.exe
+*.pdb
+# what MapPorter writes next to itself
+_cache/
+_test/
+workshop_cache/
+gmod_index_cache.json
+*_report.txt
+last_report.txt
+# maps and game content never go in here
+*.bsp
+*.gma
+*.vpk
+*.vtf
+*.vmt
+*.mdl

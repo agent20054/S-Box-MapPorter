@@ -1,0 +1,1982 @@
+using System;
+using System.Collections.Generic;
+
+// Runtime behaviour for brush entities converted from Source maps by MapPorter.
+// A script file (.csx): addon projects load these, not compiled C# code.
+// Written in plain C# (no pattern matching, LINQ, lambdas, tuples or async) because the script interpreter supports a subset.
+//   MapMover        func_door / func_movelinear: slides along a direction
+//   MapButton       func_button: fires outputs like "Elevator1,Open,,1"
+//   MapDoorRotating prop_door_rotating: swings around its hinge
+//   MapPressRelay   on each brush piece, so the Use key reaches the entity on its parent
+
+/// <summary>A named map entity that outputs can target (the Source "targetname").</summary>
+public class MapEntity : Component
+{
+	[Property] public string TargetName { get; set; } = "";
+
+	// outputs waiting for their delay: target, input, param, fire time
+	List<string> pendingTarget = new List<string>();
+	List<string> pendingInput = new List<string>();
+	List<string> pendingParam = new List<string>();
+	List<float> pendingTime = new List<float>();
+	List<GameObject> pendingActivator = new List<GameObject>();
+
+	[Property, TextArea] public string OnUser1 { get; set; } = "";
+	[Property, TextArea] public string OnUser2 { get; set; } = "";
+	[Property, TextArea] public string OnUser3 { get; set; } = "";
+	[Property, TextArea] public string OnUser4 { get; set; } = "";
+
+	/// <summary>Names given to players by "!activator,AddOutput,targetname X" (a Source teleport trick).</summary>
+	public static readonly Dictionary<string, GameObject> Aliases = new Dictionary<string, GameObject>();
+
+	/// <summary>Handle a Source input such as Open, Close, Toggle, Press.</summary>
+	public virtual void HandleInput( string input, string param, GameObject activator ) { }
+
+	public virtual bool CanUse() { return false; }
+
+	/// <summary>Called when a player presses Use on this entity or one of its pieces.</summary>
+	public virtual bool Use( GameObject activator ) { return false; }
+
+	/// <summary>Queues outputs written as "target,input,param,delay" lines.</summary>
+	public void Fire( string outputs, GameObject activator )
+	{
+		if ( outputs == null || outputs.Length == 0 ) return;
+		string[] lines = outputs.Split( '\n' );
+		// "X,Open" and "X,Close" fired together act as a toggle (a common Source elevator trick)
+		for ( int i = 0; i < lines.Length; i++ )
+		{
+			string[] p = lines[i].Split( ',' );
+			if ( p.Length < 2 ) continue;
+			string target = p[0].Trim();
+			string input = p[1].Trim();
+			string param = "";
+			if ( p.Length > 2 ) param = p[2];
+			float delay = 0;
+			if ( p.Length > 3 ) delay = ParseFloat( p[3] );
+			string lower = input.ToLower();
+			if ( lower == "open" && HasPair( lines, target, "close" ) ) input = "Toggle";
+			else if ( lower == "close" && HasPair( lines, target, "open" ) ) continue;
+			pendingTarget.Add( target );
+			pendingInput.Add( input );
+			pendingParam.Add( param );
+			pendingTime.Add( Time.Now + delay );
+			pendingActivator.Add( activator );
+		}
+		DispatchDue();
+	}
+
+	static bool HasPair( string[] lines, string target, string input )
+	{
+		for ( int i = 0; i < lines.Length; i++ )
+		{
+			string[] p = lines[i].Split( ',' );
+			if ( p.Length < 2 ) continue;
+			if ( p[0].Trim().ToLower() == target.ToLower() && p[1].Trim().ToLower() == input ) return true;
+		}
+		return false;
+	}
+
+	static float ParseFloat( string s )
+	{
+		float f = 0;
+		if ( float.TryParse( s.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f ) ) return f;
+		return 0;
+	}
+
+	/// <summary>Sends every queued output whose time has come.</summary>
+	protected void DispatchDue()
+	{
+		int i = 0;
+		while ( i < pendingTime.Count )
+		{
+			if ( pendingTime[i] > Time.Now ) { i++; continue; }
+			string target = pendingTarget[i];
+			string input = pendingInput[i];
+			string param = pendingParam[i];
+			GameObject activator = pendingActivator[i];
+			pendingTarget.RemoveAt( i );
+			pendingInput.RemoveAt( i );
+			pendingParam.RemoveAt( i );
+			pendingTime.RemoveAt( i );
+			pendingActivator.RemoveAt( i );
+			string want = target.ToLower();
+			string lin = input.ToLower();
+			if ( want == "!self" || want == "!caller" ) { Deliver( this, lin, input, param, activator ); continue; }
+			if ( want == "!activator" || want == "!player" )
+			{
+				GameObject who = activator;
+				if ( who == null ) foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() ) { who = p.GameObject; break; }
+				if ( who == null ) continue;
+				MapEntity me = who.GetComponent<MapEntity>();
+				if ( me != null ) { Deliver( me, lin, input, param, activator ); continue; }
+				// a player: AddOutput targetname, and which fog it sees
+				if ( lin == "addoutput" ) Rename( who, param );
+				else if ( lin == "setfogcontroller" ) MapFog.Activate( Scene, param );
+				continue;
+			}
+			foreach ( MapEntity e in Scene.GetAllComponents<MapEntity>() )
+			{
+				string t = e.TargetName.ToLower();
+				bool hit = t == want || (want.EndsWith( "*" ) && want.Length > 1 && t.StartsWith( want.Substring( 0, want.Length - 1 ) ));
+				if ( !hit ) continue;
+				Deliver( e, lin, input, param, activator );
+			}
+		}
+	}
+
+	protected override void OnFixedUpdate()
+	{
+		if ( pendingTime.Count > 0 ) DispatchDue();
+		Tick();
+	}
+
+	protected virtual void Tick() { }
+
+	/// <summary>Inputs every entity understands, then the entity's own.</summary>
+	static void Deliver( MapEntity e, string lin, string input, string param, GameObject activator )
+	{
+		if ( lin == "kill" ) { e.GameObject.Destroy(); return; }
+		if ( lin == "fireuser1" ) { e.Fire( e.OnUser1, activator ); return; }
+		if ( lin == "fireuser2" ) { e.Fire( e.OnUser2, activator ); return; }
+		if ( lin == "fireuser3" ) { e.Fire( e.OnUser3, activator ); return; }
+		if ( lin == "fireuser4" ) { e.Fire( e.OnUser4, activator ); return; }
+		if ( lin == "addoutput" )
+		{
+			string pt = param.Trim();
+			if ( pt.ToLower().StartsWith( "targetname" ) ) { e.TargetName = pt.Substring( 10 ).Trim(); return; }
+		}
+		e.HandleInput( input, param, activator );
+	}
+
+	static void Rename( GameObject who, string param )
+	{
+		string pt = param.Trim();
+		if ( !pt.ToLower().StartsWith( "targetname" ) ) return;
+		string name = pt.Substring( 10 ).Trim().ToLower();
+		List<string> drop = new List<string>();
+		foreach ( KeyValuePair<string, GameObject> kv in Aliases ) if ( kv.Value == who ) drop.Add( kv.Key );
+		for ( int i = 0; i < drop.Count; i++ ) Aliases.Remove( drop[i] );
+		if ( name != "" ) Aliases[name] = who;
+	}
+
+	/// <summary>The first map entity with this name ("name*" matches a prefix, as in Source).</summary>
+	public static MapEntity FindEntity( Scene scene, string name )
+	{
+		if ( name == null || name == "" ) return null;
+		string n = name.ToLower();
+		bool prefix = n.EndsWith( "*" );
+		if ( prefix ) n = n.Substring( 0, n.Length - 1 );
+		foreach ( MapEntity e in scene.GetAllComponents<MapEntity>() )
+		{
+			string t = e.TargetName.ToLower();
+			if ( t == n || (prefix && t.StartsWith( n )) ) return e;
+		}
+		return null;
+	}
+
+	/// <summary>Moves a player (or any object) to a spot, optionally facing a yaw, and stops it.</summary>
+	public static void MoveTo( GameObject who, Vector3 pos, bool face, float yaw )
+	{
+		PlayerController pc = who.GetComponent<PlayerController>();
+		who.WorldPosition = pos;
+		if ( pc == null ) return;
+		if ( pc.Body != null ) pc.Body.Velocity = Vector3.Zero;
+		if ( face ) pc.EyeAngles = new Angles( 0, yaw, 0 );
+	}
+
+	SoundHandle moveSound;
+
+	/// <summary>Plays a converted Source sound (a .sound asset path) on this object.</summary>
+	protected void PlaySound( string sound )
+	{
+		if ( sound == null || sound == "" ) return;
+		SoundHandle h = Sound.Play( sound, WorldPosition );
+		if ( h == null ) return;
+		h.Parent = GameObject;
+		StopMoveSound();
+		moveSound = h;
+	}
+
+	protected void StopMoveSound()
+	{
+		if ( moveSound == null ) return;
+		moveSound.Stop( 0.15f );
+		moveSound = null;
+	}
+}
+
+/// <summary>func_door / func_movelinear: slides between closed (0) and open (1).</summary>
+public class MapMover : MapEntity
+{
+	/// <summary>World direction it opens towards.</summary>
+	[Property] public Vector3 MoveDirection { get; set; } = Vector3.Up;
+	[Property] public float Distance { get; set; } = 64;
+	[Property] public float Speed { get; set; } = 100;
+	/// <summary>Seconds before closing again; -1 stays open.</summary>
+	[Property] public float Wait { get; set; } = -1;
+	[Property] public float StartPosition { get; set; } = 0;
+	[Property] public bool UseOpens { get; set; }
+	[Property] public bool TouchOpens { get; set; }
+	[Property] public bool Toggle { get; set; }
+	[Property] public bool Locked { get; set; }
+	/// <summary>Half-size of the box players must be in to open it by touch.</summary>
+	[Property] public Vector3 TouchExtents { get; set; } = new Vector3( 64, 64, 64 );
+	[Property, TextArea] public string OnOpen { get; set; } = "";
+	[Property, TextArea] public string OnClose { get; set; } = "";
+	[Property, TextArea] public string OnFullyOpen { get; set; } = "";
+	[Property, TextArea] public string OnFullyClosed { get; set; } = "";
+	[Property] public string OpenStartSound { get; set; } = "";
+	[Property] public string OpenStopSound { get; set; } = "";
+	[Property] public string CloseStartSound { get; set; } = "";
+	[Property] public string CloseStopSound { get; set; } = "";
+
+	public float Position { get; set; }
+	public float Goal { get; set; }
+
+	Vector3 closedPos;
+	Vector3 dir;
+	float arrivedAt;
+	bool arrived = true;
+
+	protected override void OnStart()
+	{
+		dir = MoveDirection.Normal;
+		closedPos = WorldPosition - dir * Distance * StartPosition;
+		Position = StartPosition;
+		Goal = StartPosition;
+	}
+
+	public override bool CanUse() { return UseOpens && !Locked; }
+
+	public override bool Use( GameObject activator )
+	{
+		if ( !CanUse() ) return false;
+		if ( Goal > 0.5f && (Toggle || Wait < 0) ) Close( activator );
+		else Open( activator );
+		return true;
+	}
+
+	public void Open( GameObject activator )
+	{
+		if ( Goal == 1 ) return;
+		Goal = 1;
+		arrived = false;
+		PlaySound( OpenStartSound );
+		Fire( OnOpen, activator );
+	}
+
+	public void Close( GameObject activator )
+	{
+		if ( Goal == 0 ) return;
+		Goal = 0;
+		arrived = false;
+		PlaySound( CloseStartSound );
+		Fire( OnClose, activator );
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "open" ) Open( activator );
+		else if ( i == "close" ) Close( activator );
+		else if ( i == "toggle" )
+		{
+			if ( Goal > 0.5f ) Close( activator );
+			else Open( activator );
+		}
+		else if ( i == "lock" ) Locked = true;
+		else if ( i == "unlock" ) Locked = false;
+		else if ( i == "setposition" )
+		{
+			// func_movelinear: move to a fraction of the way (0 closed, 1 open)
+			float f = 0;
+			if ( !float.TryParse( param.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f ) ) return;
+			if ( f < 0 ) f = 0;
+			if ( f > 1 ) f = 1;
+			if ( f == Goal ) return;
+			bool opening = f > Goal;
+			Goal = f;
+			arrived = false;
+			PlaySound( opening ? OpenStartSound : CloseStartSound );
+		}
+		else if ( i == "setspeed" )
+		{
+			float sp = 0;
+			if ( float.TryParse( param.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out sp ) && sp > 0 ) Speed = sp;
+		}
+	}
+
+	protected override void Tick()
+	{
+		if ( IsProxy ) return;
+
+		if ( TouchOpens && !Locked && Goal < 1 && PlayerNear() ) Open( null );
+
+		if ( Position != Goal )
+		{
+			float step = 1;
+			if ( Distance > 0 ) step = Speed * Time.Delta / Distance;
+			if ( Position < Goal )
+			{
+				Position = Position + step;
+				if ( Position > Goal ) Position = Goal;
+			}
+			else
+			{
+				Position = Position - step;
+				if ( Position < Goal ) Position = Goal;
+			}
+		}
+		else if ( !arrived )
+		{
+			arrived = true;
+			arrivedAt = Time.Now;
+			StopMoveSound();
+			if ( Goal >= 1 ) { PlaySound( OpenStopSound ); Fire( OnFullyOpen, null ); }
+			else if ( Goal <= 0 ) { PlaySound( CloseStopSound ); Fire( OnFullyClosed, null ); }
+			else PlaySound( OpenStopSound );
+		}
+		else if ( Goal >= 1 && Wait >= 0 && !Toggle && Time.Now - arrivedAt > Wait )
+		{
+			if ( !(TouchOpens && PlayerNear()) ) Close( null );
+		}
+
+		WorldPosition = closedPos + dir * Distance * Position;
+	}
+
+	bool PlayerNear()
+	{
+		Vector3 min = closedPos - TouchExtents;
+		Vector3 max = closedPos + TouchExtents;
+		foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() )
+		{
+			Vector3 v = p.WorldPosition;
+			if ( v.x >= min.x && v.y >= min.y && v.z >= min.z && v.x <= max.x && v.y <= max.y && v.z <= max.z ) return true;
+		}
+		return false;
+	}
+}
+
+/// <summary>func_button: fires its outputs when used.</summary>
+public class MapButton : MapEntity
+{
+	/// <summary>Fired when the button is shot or hit (Source's OnDamaged).</summary>
+	[Property, TextArea] public string OnDamaged { get; set; } = "";
+	/// <summary>Source flag 512: damage presses it too.</summary>
+	[Property] public bool DamageActivates { get; set; }
+
+	// s&box scripts can't implement IDamageable (it takes an "in" parameter), so shots can't reach this yet
+	public void Damaged( GameObject attacker )
+	{
+		Fire( OnDamaged, attacker );
+		if ( DamageActivates ) Press( attacker );
+	}
+
+	[Property, TextArea] public string OnPressed { get; set; } = "";
+	[Property] public float Wait { get; set; } = 1;
+	[Property] public bool UseActivates { get; set; } = true;
+	[Property] public string PressSound { get; set; } = "";
+	[Property] public bool Locked { get; set; }
+	/// <summary>Toggle button (Source flag 32): each press flips it in or out.</summary>
+	[Property] public bool Toggle { get; set; }
+	[Property, TextArea] public string OnIn { get; set; } = "";
+	[Property, TextArea] public string OnOut { get; set; } = "";
+	[Property, TextArea] public string OnUseLocked { get; set; } = "";
+
+	float lastPressed = -1000;
+	bool isIn;
+	float outAt = -1;
+	GameObject outActivator;
+
+	public override bool CanUse() { return UseActivates && (Toggle || Wait < 0 || Time.Now - lastPressed > Wait); }
+
+	public override bool Use( GameObject activator )
+	{
+		if ( !CanUse() ) return false;
+		Press( activator );
+		return true;
+	}
+
+	void Press( GameObject activator )
+	{
+		if ( Locked ) { Fire( OnUseLocked, activator ); return; }
+		if ( Toggle )
+		{
+			isIn = !isIn;
+			PlaySound( PressSound );
+			Fire( OnPressed, activator );
+			Fire( isIn ? OnIn : OnOut, activator );
+			return;
+		}
+		if ( isIn ) return;
+		if ( Wait >= 0 && Time.Now - lastPressed < Wait ) return;
+		lastPressed = Time.Now;
+		isIn = true;
+		PlaySound( PressSound );
+		Fire( OnPressed, activator );
+		Fire( OnIn, activator );
+		// it pops back out after Wait seconds; -1 stays in
+		if ( Wait >= 0 ) { outAt = Time.Now + Wait; outActivator = activator; }
+	}
+
+	protected override void Tick()
+	{
+		if ( outAt < 0 || Time.Now < outAt ) return;
+		outAt = -1;
+		isIn = false;
+		Fire( OnOut, outActivator );
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "press" ) Press( activator );
+		else if ( i == "pressin" ) { if ( !isIn ) { if ( Toggle ) Press( activator ); else { isIn = true; Fire( OnPressed, activator ); Fire( OnIn, activator ); } } }
+		else if ( i == "pressout" ) { if ( isIn ) { if ( Toggle ) Press( activator ); else { isIn = false; outAt = -1; Fire( OnOut, activator ); } } }
+		else if ( i == "lock" ) Locked = true;
+		else if ( i == "unlock" ) Locked = false;
+	}
+}
+
+/// <summary>prop_door_rotating: swings around its hinge (the model origin) away from whoever opens it.</summary>
+public class MapDoorRotating : MapEntity, Component.IPressable
+{
+	[Property] public float Distance { get; set; } = 90;
+	/// <summary>Degrees per second.</summary>
+	[Property] public float Speed { get; set; } = 100;
+	/// <summary>Seconds before closing again; -1 stays open.</summary>
+	[Property] public float Wait { get; set; } = -1;
+	[Property] public bool Locked { get; set; }
+	[Property] public bool UseOpens { get; set; } = true;
+	/// <summary>0 = either way, 1 = forward only, 2 = backward only (Source "opendir").</summary>
+	[Property] public int OpenDirection { get; set; }
+	/// <summary>Name of the paired door that opens and closes with this one (Source "slavename").</summary>
+	[Property] public string Slave { get; set; } = "";
+	/// <summary>0 swings around the vertical axis, 1 around X, 2 around Y (func_door_rotating flags).</summary>
+	[Property] public int Axis { get; set; }
+	[Property] public string MoveSound { get; set; } = "";
+	[Property] public string OpenSound { get; set; } = "";
+	[Property] public string CloseSound { get; set; } = "";
+	[Property] public string LockedSound { get; set; } = "";
+	[Property, TextArea] public string OnOpen { get; set; } = "";
+	[Property, TextArea] public string OnClose { get; set; } = "";
+
+	public float Angle { get; set; }
+	public float Goal { get; set; }
+
+	Rotation closedRot;
+	bool haveClosedRot;
+	float openedAt;
+
+	protected override void OnStart() { CaptureClosed(); }
+
+	void CaptureClosed()
+	{
+		if ( haveClosedRot ) return;
+		closedRot = WorldRotation;
+		haveClosedRot = true;
+	}
+
+	public override bool CanUse() { return UseOpens && !Locked; }
+
+	public override bool Use( GameObject activator )
+	{
+		if ( Locked ) { PlaySound( LockedSound ); return false; }
+		if ( !CanUse() ) return false;
+		if ( Goal != 0 ) Close();
+		else Open( activator );
+		return true;
+	}
+
+	IPressable.Tooltip? IPressable.GetTooltip( IPressable.Event e )
+	{
+		if ( !CanUse() ) return null;
+		if ( Goal != 0 ) return new IPressable.Tooltip( "Close", "door_front", null );
+		return new IPressable.Tooltip( "Open", "door_front", null );
+	}
+
+	bool IPressable.CanPress( IPressable.Event e ) { return UseOpens; }
+
+	bool IPressable.Press( IPressable.Event e )
+	{
+		GameObject who = null;
+		if ( e.Source != null ) who = e.Source.GameObject;
+		return Use( who );
+	}
+
+	public void Open( GameObject activator )
+	{
+		OpenSelf( activator );
+		MapDoorRotating other = Partner();
+		if ( other != null ) other.OpenSelf( activator );
+	}
+
+	public void Close()
+	{
+		CloseSelf();
+		MapDoorRotating other = Partner();
+		if ( other != null ) other.CloseSelf();
+	}
+
+	void OpenSelf( GameObject activator )
+	{
+		if ( Goal != 0 ) return;
+		CaptureClosed();
+		float amount = Math.Abs( Distance );
+		float goal = Distance;
+		if ( OpenDirection == 2 ) goal = -Distance;
+		else if ( OpenDirection == 0 )
+		{
+			// a positive yaw swings the door toward its back, so open away from whoever used it
+			goal = amount;
+			if ( activator != null )
+			{
+				Vector3 toActivator = activator.WorldPosition - WorldPosition;
+				if ( Vector3.Dot( toActivator, closedRot.Forward ) < 0 ) goal = -amount;
+			}
+		}
+		Goal = goal;
+		openedAt = Time.Now;
+		PlaySound( MoveSound );
+		Fire( OnOpen, activator );
+	}
+
+	void CloseSelf()
+	{
+		if ( Goal == 0 ) return;
+		Goal = 0;
+		PlaySound( MoveSound );
+		Fire( OnClose, null );
+	}
+
+	/// <summary>The door named by Slave, or the door that names this one as its slave.</summary>
+	MapDoorRotating Partner()
+	{
+		foreach ( MapDoorRotating d in Scene.GetAllComponents<MapDoorRotating>() )
+		{
+			if ( d == this ) continue;
+			if ( Slave != "" && d.TargetName.ToLower() == Slave.ToLower() ) return d;
+			if ( TargetName != "" && d.Slave.ToLower() == TargetName.ToLower() ) return d;
+		}
+		return null;
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "open" ) Open( activator );
+		else if ( i == "close" ) Close();
+		else if ( i == "toggle" )
+		{
+			if ( Goal != 0 ) Close();
+			else Open( activator );
+		}
+		else if ( i == "lock" ) Locked = true;
+		else if ( i == "unlock" ) Locked = false;
+	}
+
+	protected override void Tick()
+	{
+		if ( IsProxy ) return;
+		if ( Angle != Goal )
+		{
+			float before = Angle;
+			float step = Speed * Time.Delta;
+			if ( Angle < Goal )
+			{
+				Angle = Angle + step;
+				if ( Angle > Goal ) Angle = Goal;
+			}
+			else
+			{
+				Angle = Angle - step;
+				if ( Angle < Goal ) Angle = Goal;
+			}
+			if ( Angle == Goal && before != Goal )
+			{
+				if ( Goal == 0 ) PlaySound( CloseSound );
+				else PlaySound( OpenSound );
+			}
+		}
+		else if ( Goal != 0 && Wait >= 0 && Time.Now - openedAt > Wait + Math.Abs( Distance ) / Math.Max( 1, Speed ) )
+		{
+			Close();
+		}
+		if ( !haveClosedRot ) return;
+		Rotation turn = Rotation.FromYaw( Angle );
+		if ( Axis == 1 ) turn = Rotation.FromRoll( Angle );
+		else if ( Axis == 2 ) turn = Rotation.FromPitch( Angle );
+		WorldRotation = closedRot * turn;
+	}
+}
+
+/// <summary>Lets the Use key on a brush piece reach the MapEntity on its parent.</summary>
+public class MapPressRelay : Component, Component.IPressable
+{
+	MapEntity Target()
+	{
+		if ( GameObject.Parent == null ) return null;
+		return GameObject.Parent.GetComponent<MapEntity>();
+	}
+
+	IPressable.Tooltip? IPressable.GetTooltip( IPressable.Event e )
+	{
+		MapEntity t = Target();
+		if ( t == null || !t.CanUse() ) return null;
+		return new IPressable.Tooltip( "Use", "touch_app", null );
+	}
+
+	bool IPressable.CanPress( IPressable.Event e )
+	{
+		MapEntity t = Target();
+		return t != null && t.CanUse();
+	}
+
+	bool IPressable.Press( IPressable.Event e )
+	{
+		MapEntity t = Target();
+		if ( t == null ) return false;
+		GameObject who = null;
+		if ( e.Source != null ) who = e.Source.GameObject;
+		return t.Use( who );
+	}
+}
+
+/// <summary>trigger_multiple / trigger_once: fires outputs when players walk in and out of a box.</summary>
+public class MapTrigger : MapEntity
+{
+	[Property] public Vector3 Extents { get; set; } = new Vector3( 32, 32, 32 );
+	/// <summary>Seconds between OnTrigger while someone stays inside; -1 fires once and never again.</summary>
+	[Property] public float Wait { get; set; } = 1;
+	[Property] public bool Disabled { get; set; }
+	/// <summary>trigger_teleport: the named entity players are moved to.</summary>
+	[Property] public string TeleportTo { get; set; } = "";
+	/// <summary>trigger_teleport: keeps the player's offset from this entity at the destination.</summary>
+	[Property] public string Landmark { get; set; } = "";
+	/// <summary>trigger_hurt: damage a second to everyone inside (negative heals).</summary>
+	[Property] public float Damage { get; set; }
+	[Property, TextArea] public string OnTrigger { get; set; } = "";
+	[Property, TextArea] public string OnStartTouch { get; set; } = "";
+	[Property, TextArea] public string OnStartTouchAll { get; set; } = "";
+	[Property, TextArea] public string OnEndTouch { get; set; } = "";
+	[Property, TextArea] public string OnEndTouchAll { get; set; } = "";
+
+	List<GameObject> inside = new List<GameObject>();
+	float nextTrigger;
+	float nextHurt;
+
+	void Hurt( GameObject who, float amount )
+	{
+		foreach ( Component c in who.Components.GetAll( FindMode.EnabledInSelfAndDescendants ) )
+		{
+			Component.IDamageable d = c as Component.IDamageable;
+			if ( d == null ) continue;
+			if ( amount < 0 )
+			{
+				if ( d.MaxHealth <= 0 ) continue;
+				d.Health = MathF.Min( d.MaxHealth, d.Health - amount );
+			}
+			// (calling OnDamage isn't allowed in s&box scripts: it takes an "in" parameter, so hurting lowers health to 1 at most)
+			else d.Health = MathF.Max( MathF.Min( d.Health, 1 ), d.Health - amount );
+			return;
+		}
+	}
+	bool spent;
+
+	protected override void Tick()
+	{
+		if ( IsProxy || Disabled ) return;
+		Vector3 c = WorldPosition;
+		// the player's hull (32 wide, 72 tall) touching the box
+		Vector3 min = c - Extents - new Vector3( 16, 16, 72 );
+		Vector3 max = c + Extents + new Vector3( 16, 16, 0 );
+		List<GameObject> now = new List<GameObject>();
+		foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() )
+		{
+			Vector3 v = p.WorldPosition;
+			if ( v.x >= min.x && v.y >= min.y && v.z >= min.z && v.x <= max.x && v.y <= max.y && v.z <= max.z ) now.Add( p.GameObject );
+		}
+		for ( int i = 0; i < now.Count; i++ )
+		{
+			if ( inside.Contains( now[i] ) ) continue;
+			if ( inside.Count == 0 ) Fire( OnStartTouchAll, now[i] );
+			inside.Add( now[i] );
+			Fire( OnStartTouch, now[i] );
+			if ( TeleportTo != "" ) Teleport( now[i] );
+		}
+		int k = 0;
+		while ( k < inside.Count )
+		{
+			if ( now.Contains( inside[k] ) ) { k++; continue; }
+			GameObject left = inside[k];
+			inside.RemoveAt( k );
+			Fire( OnEndTouch, left );
+			if ( inside.Count == 0 ) Fire( OnEndTouchAll, left );
+		}
+		if ( Damage != 0 && inside.Count > 0 && Time.Now >= nextHurt )
+		{
+			// Source hurts every half second, half the damage a second each time
+			nextHurt = Time.Now + 0.5f;
+			for ( int h = 0; h < inside.Count; h++ ) Hurt( inside[h], Damage * 0.5f );
+		}
+		if ( inside.Count > 0 && !spent && Time.Now >= nextTrigger )
+		{
+			Fire( OnTrigger, inside[0] );
+			if ( Wait < 0 ) spent = true;
+			else nextTrigger = Time.Now + Wait;
+		}
+	}
+
+	void Teleport( GameObject who )
+	{
+		MapEntity dest = FindEntity( Scene, TeleportTo );
+		Log.Info( "MapPorter: " + TargetName + " teleports to " + TeleportTo + (dest == null ? " (not found)" : "") );
+		if ( dest == null ) return;
+		Vector3 pos = dest.WorldPosition;
+		MapEntity mark = Landmark == "" ? null : FindEntity( Scene, Landmark );
+		if ( mark != null ) pos = pos + (who.WorldPosition - mark.WorldPosition);
+		MoveTo( who, pos, mark == null, dest.WorldRotation.Yaw() );
+		inside.Remove( who );
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "enable" ) Disabled = false;
+		else if ( i == "disable" ) { Disabled = true; inside.Clear(); }
+		else if ( i == "toggle" ) Disabled = !Disabled;
+		else if ( i == "setdamage" )
+		{
+			float v = 0;
+			if ( float.TryParse( param.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v ) ) Damage = v;
+		}
+	}
+}
+
+/// <summary>logic_relay / logic_auto: passes a Trigger input (or the map starting) on to its outputs.</summary>
+public class MapLogic : MapEntity
+{
+	[Property] public bool AutoFire { get; set; }
+	[Property] public bool Disabled { get; set; }
+	[Property] public bool OnlyOnce { get; set; }
+	[Property, TextArea] public string OnTrigger { get; set; } = "";
+
+	bool fired;
+	bool started;
+
+	protected override void Tick()
+	{
+		if ( IsProxy || started ) return;
+		started = true;
+		if ( AutoFire ) Trigger( null );
+	}
+
+	void Trigger( GameObject activator )
+	{
+		if ( Disabled || (OnlyOnce && fired) ) return;
+		fired = true;
+		Fire( OnTrigger, activator );
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "trigger" ) Trigger( activator );
+		else if ( i == "enable" ) Disabled = false;
+		else if ( i == "disable" ) Disabled = true;
+		else if ( i == "toggle" ) Disabled = !Disabled;
+	}
+}
+
+/// <summary>point_teleport: moves a named entity (or the player who caused it) here on Teleport.</summary>
+public class MapPointTeleport : MapEntity
+{
+	[Property] public string Target { get; set; } = "";
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		if ( input.ToLower() != "teleport" && input.ToLower() != "teleportentity" ) return;
+		GameObject who = null;
+		if ( input.ToLower() == "teleportentity" || Target.ToLower() == "!activator" || Target.ToLower() == "!player" ) who = activator;
+		else
+		{
+			MapEntity e = FindEntity( Scene, Target );
+			if ( e != null ) who = e.GameObject;
+			else if ( Aliases.ContainsKey( Target.ToLower() ) ) who = Aliases[Target.ToLower()];
+		}
+		if ( who == null && Target.ToLower() == "!player" )
+		{
+			foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() ) { who = p.GameObject; break; }
+		}
+		if ( who == null ) return;
+		MoveTo( who, WorldPosition, true, WorldRotation.Yaw() );
+	}
+}
+
+/// <summary>logic_timer: fires OnTimer every RefireTime seconds (or a random time between the bounds).</summary>
+public class MapTimer : MapEntity
+{
+	[Property] public float RefireTime { get; set; } = 1;
+	[Property] public bool UseRandomTime { get; set; }
+	[Property] public float LowerRandomBound { get; set; } = 1;
+	[Property] public float UpperRandomBound { get; set; } = 5;
+	[Property] public bool Disabled { get; set; }
+	[Property, TextArea] public string OnTimer { get; set; } = "";
+
+	float next = -1;
+
+	float Interval()
+	{
+		if ( UseRandomTime ) return LowerRandomBound + Game.Random.NextSingle() * (UpperRandomBound - LowerRandomBound);
+		return RefireTime > 0.01f ? RefireTime : 0.01f;
+	}
+
+	protected override void Tick()
+	{
+		if ( IsProxy || Disabled ) return;
+		if ( next < 0 ) { next = Time.Now + Interval(); return; }
+		if ( Time.Now < next ) return;
+		next = Time.Now + Interval();
+		Fire( OnTimer, null );
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "enable" ) { Disabled = false; next = -1; }
+		else if ( i == "disable" ) Disabled = true;
+		else if ( i == "toggle" ) { Disabled = !Disabled; next = -1; }
+		else if ( i == "firetimer" ) { Fire( OnTimer, activator ); next = Time.Now + Interval(); }
+		else if ( i == "refiretime" ) { float f = 0; if ( float.TryParse( param, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f ) ) RefireTime = f; }
+		else if ( i == "resettimer" ) next = Time.Now + Interval();
+	}
+}
+
+/// <summary>math_counter: a number other entities add to; fires OnHitMax / OnHitMin at its limits.</summary>
+public class MapCounter : MapEntity
+{
+	[Property] public float Value { get; set; }
+	[Property] public float Min { get; set; }
+	[Property] public float Max { get; set; }
+	[Property] public bool Disabled { get; set; }
+	[Property, TextArea] public string OnHitMax { get; set; } = "";
+	[Property, TextArea] public string OnHitMin { get; set; } = "";
+
+	void Set( float v, GameObject activator )
+	{
+		bool limited = Max > Min || Max != 0 || Min != 0;
+		if ( limited && v >= Max ) { v = Max; if ( Value < Max ) { Value = v; Fire( OnHitMax, activator ); return; } }
+		if ( limited && v <= Min ) { v = Min; if ( Value > Min ) { Value = v; Fire( OnHitMin, activator ); return; } }
+		Value = v;
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		float f = 0;
+		float.TryParse( param, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f );
+		if ( i == "enable" ) Disabled = false;
+		else if ( i == "disable" ) Disabled = true;
+		if ( Disabled ) return;
+		if ( i == "add" ) Set( Value + f, activator );
+		else if ( i == "subtract" ) Set( Value - f, activator );
+		else if ( i == "multiply" ) Set( Value * f, activator );
+		else if ( i == "divide" && f != 0 ) Set( Value / f, activator );
+		else if ( i == "setvalue" || i == "setvaluenofire" ) Set( f, activator );
+		else if ( i == "sethitmax" ) Max = f;
+		else if ( i == "sethitmin" ) Min = f;
+	}
+}
+
+/// <summary>logic_case: compares InValue against Case01..Case16 and fires the matching OnCaseNN.</summary>
+public class MapCase : MapEntity
+{
+	[Property] public string Cases { get; set; } = "";
+	[Property, TextArea] public string CaseOutputs { get; set; } = "";
+	[Property, TextArea] public string OnDefault { get; set; } = "";
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		string[] cases = Cases.Split( (char)31 );
+		string[] outs = CaseOutputs.Split( (char)30 );
+		if ( i == "invalue" )
+		{
+			for ( int k = 0; k < cases.Length && k < outs.Length; k++ )
+			{
+				if ( cases[k] != "" && cases[k].ToLower() == param.Trim().ToLower() ) { Fire( outs[k], activator ); return; }
+			}
+			Fire( OnDefault, activator );
+		}
+		else if ( i == "pickrandom" || i == "pickrandomshuffle" )
+		{
+			List<int> used = new List<int>();
+			for ( int k = 0; k < cases.Length && k < outs.Length; k++ ) if ( outs[k] != "" ) used.Add( k );
+			if ( used.Count == 0 ) return;
+			int pick = used[Game.Random.Next( used.Count )];
+			Fire( outs[pick], activator );
+		}
+	}
+}
+
+/// <summary>func_brush / func_wall_toggle and named props: shown, hidden and made solid or not by outputs.</summary>
+public class MapBrush : MapEntity
+{
+	[Property] public bool StartDisabled { get; set; }
+
+	bool started;
+	bool visible = true;
+
+	protected override void Tick()
+	{
+		if ( started ) return;
+		started = true;
+		if ( StartDisabled ) SetVisible( false );
+	}
+
+	void SetVisible( bool on )
+	{
+		visible = on;
+		foreach ( ModelRenderer r in GameObject.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = on;
+		foreach ( Collider c in GameObject.Components.GetAll<Collider>( FindMode.EverythingInSelfAndDescendants ) ) c.Enabled = on;
+	}
+
+	void SetColor( string param )
+	{
+		string[] p = param.Trim().Split( ' ' );
+		if ( p.Length < 3 ) return;
+		float r = 0, g = 0, b = 0;
+		float.TryParse( p[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out r );
+		float.TryParse( p[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out g );
+		float.TryParse( p[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out b );
+		Color c = new Color( r / 255f, g / 255f, b / 255f, 1 );
+		foreach ( MeshComponent m in GameObject.Components.GetAll<MeshComponent>( FindMode.EverythingInSelfAndDescendants ) ) m.Color = c;
+		foreach ( ModelRenderer r2 in GameObject.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r2.Tint = c;
+	}
+
+	void SetSolid( bool on )
+	{
+		foreach ( Collider c in GameObject.Components.GetAll<Collider>( FindMode.EverythingInSelfAndDescendants ) )
+		{
+			MeshComponent mc = c as MeshComponent;
+			if ( mc != null ) continue;
+			c.Enabled = on;
+		}
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "enable" || i == "turnon" ) SetVisible( true );
+		else if ( i == "disable" || i == "turnoff" ) SetVisible( false );
+		else if ( i == "toggle" ) SetVisible( !visible );
+		else if ( i == "color" ) SetColor( param );
+		else if ( i == "disablecollision" ) SetSolid( false );
+		else if ( i == "enablecollision" ) SetSolid( true );
+	}
+}
+
+/// <summary>prop_dynamic with animations: moves one child per bone through the model's own sequences (converted from the .mdl).</summary>
+public class MapAnimProp : MapEntity
+{
+	[Property] public string Parents { get; set; } = "";
+	[Property, TextArea] public string Animations { get; set; } = "";
+	[Property] public string DefaultAnimation { get; set; } = "";
+	[Property, TextArea] public string OnAnimationDone { get; set; } = "";
+
+	List<string> names;
+	List<float> fps;
+	List<bool> loops;
+	List<int> frameCounts;
+	List<float[]> data;
+	int[] parent;
+	int boneCount;
+	List<GameObject> parts = new List<GameObject>();
+	List<int> partBones = new List<int>();
+	Vector3[] wp;
+	Rotation[] wr;
+
+	int current = -1;
+	float startTime;
+	bool doneFired;
+	bool hidden;
+
+	void Parse()
+	{
+		names = new List<string>(); fps = new List<float>(); loops = new List<bool>(); frameCounts = new List<int>(); data = new List<float[]>();
+		string[] ps = Parents.Split( ',' );
+		boneCount = ps.Length;
+		parent = new int[boneCount];
+		for ( int i = 0; i < boneCount; i++ ) { int v = -1; int.TryParse( ps[i], out v ); parent[i] = v; }
+		wp = new Vector3[boneCount];
+		wr = new Rotation[boneCount];
+		string[] seqs = Animations.Split( '|' );
+		for ( int i = 0; i < seqs.Length; i++ )
+		{
+			string[] f = seqs[i].Split( ';' );
+			if ( f.Length < 5 ) continue;
+			names.Add( f[0] );
+			fps.Add( Num( f[1] ) );
+			loops.Add( f[2] == "1" );
+			int n = 1; int.TryParse( f[3], out n );
+			frameCounts.Add( n );
+			string[] vals = f[4].Split( ',' );
+			float[] arr = new float[vals.Length];
+			for ( int k = 0; k < vals.Length; k++ ) arr[k] = Num( vals[k] );
+			data.Add( arr );
+		}
+		foreach ( GameObject c in GameObject.Children )
+		{
+			if ( !c.Name.StartsWith( "bone_" ) ) continue;
+			int b = -1;
+			if ( int.TryParse( c.Name.Substring( 5 ), out b ) && b < boneCount ) { parts.Add( c ); partBones.Add( b ); }
+		}
+	}
+
+	static float Num( string s )
+	{
+		float f = 0;
+		float.TryParse( s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f );
+		return f;
+	}
+
+	int Find( string name )
+	{
+		for ( int i = 0; i < names.Count; i++ ) if ( names[i].ToLower() == name.ToLower() ) return i;
+		return -1;
+	}
+
+	void Play( string name )
+	{
+		int i = Find( name );
+		Log.Info( "MapPorter: " + TargetName + " plays " + name + (i < 0 ? " (no such animation)" : "") );
+		if ( i < 0 ) return;
+		current = i;
+		startTime = Time.Now;
+		doneFired = false;
+	}
+
+	protected override void Tick()
+	{
+		if ( names == null ) Parse();
+		if ( current < 0 ) { Play( DefaultAnimation ); if ( current < 0 ) return; }
+		int frames = frameCounts[current];
+		float t = (Time.Now - startTime) * fps[current];
+		bool finished = false;
+		if ( loops[current] && frames > 1 ) t = t % (frames - 1);
+		else if ( t >= frames - 1 ) { t = frames - 1; finished = true; }
+		Pose( current, t );
+		if ( finished && !doneFired )
+		{
+			doneFired = true;
+			Fire( OnAnimationDone, null );
+			if ( names[current].ToLower() != DefaultAnimation.ToLower() ) Play( DefaultAnimation );
+		}
+	}
+
+	void Pose( int seq, float t )
+	{
+		float[] d = data[seq];
+		int frames = frameCounts[seq];
+		int f0 = (int)t;
+		if ( f0 > frames - 1 ) f0 = frames - 1;
+		int f1 = f0 + 1;
+		if ( f1 > frames - 1 ) f1 = loops[seq] ? 0 : frames - 1;
+		float a = t - f0;
+		for ( int b = 0; b < boneCount; b++ )
+		{
+			int o0 = (f0 * boneCount + b) * 7;
+			int o1 = (f1 * boneCount + b) * 7;
+			if ( o1 + 6 >= d.Length || o0 + 6 >= d.Length ) return;
+			Vector3 p = Vector3.Lerp( new Vector3( d[o0], d[o0 + 1], d[o0 + 2] ), new Vector3( d[o1], d[o1 + 1], d[o1 + 2] ), a );
+			Rotation r = Rotation.Slerp( new Rotation( d[o0 + 3], d[o0 + 4], d[o0 + 5], d[o0 + 6] ), new Rotation( d[o1 + 3], d[o1 + 4], d[o1 + 5], d[o1 + 6] ), a );
+			int par = parent[b];
+			if ( par >= 0 && par < b ) { wr[b] = wr[par] * r; wp[b] = wp[par] + wr[par] * p; }
+			else { wr[b] = r; wp[b] = p; }
+		}
+		for ( int i = 0; i < parts.Count; i++ )
+		{
+			parts[i].LocalPosition = wp[partBones[i]];
+			parts[i].LocalRotation = wr[partBones[i]];
+		}
+	}
+
+	void SetVisible( bool on )
+	{
+		hidden = !on;
+		foreach ( ModelRenderer r in GameObject.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = on;
+		foreach ( Collider c in GameObject.Components.GetAll<Collider>( FindMode.EverythingInSelfAndDescendants ) ) c.Enabled = on;
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		if ( names == null ) Parse();
+		string i = input.ToLower();
+		string p = param.Trim();
+		if ( i == "setanimation" ) Play( p );
+		else if ( i == "setanimationnoreset" ) { if ( current < 0 || names[current].ToLower() != p.ToLower() ) Play( p ); }
+		else if ( i == "setdefaultanimation" )
+		{
+			DefaultAnimation = p;
+			// an idle that is already done (or looping) moves on to the new default
+			if ( current < 0 || doneFired || loops[current] ) Play( p );
+		}
+		else if ( i == "enable" || i == "turnon" ) SetVisible( true );
+		else if ( i == "disable" || i == "turnoff" ) SetVisible( false );
+	}
+}
+
+/// <summary>env_fog_controller: one fog of the map. SetFogController on a player switches to the named one.</summary>
+public class MapFog : MapEntity
+{
+	/// <summary>Whether this controller has fog at all (fogenable); one without fog switches fog off.</summary>
+	[Property] public bool FogOn { get; set; } = true;
+
+	public static void Activate( Scene scene, string name )
+	{
+		string n = name.Trim().ToLower();
+		bool found = false;
+		foreach ( MapFog f in scene.GetAllComponents<MapFog>() ) if ( f.TargetName.ToLower() == n ) found = true;
+		if ( !found ) return;
+		foreach ( MapFog f in scene.GetAllComponents<MapFog>() )
+		{
+			Fog fog = f.GameObject.Components.Get<Fog>( FindMode.EverythingInSelf );
+			if ( fog != null ) fog.Enabled = f.TargetName.ToLower() == n && f.FogOn;
+		}
+	}
+}
+
+/// <summary>color_correction: a colour lookup table over the whole screen, switched by Enable/Disable and fading with
+/// distance between its falloff radii (C_ColorCorrection). MapColorGrade draws it.</summary>
+public class MapColorCorrection : MapEntity
+{
+	[Property] public string TablePath { get; set; } = "";
+	[Property] public float MinFalloff { get; set; } = -1;
+	[Property] public float MaxFalloff { get; set; } = -1;
+	[Property] public float MaxWeight { get; set; } = 1;
+	[Property] public float FadeIn { get; set; }
+	[Property] public float FadeOut { get; set; }
+	[Property] public bool StartDisabled { get; set; }
+
+	bool switched;
+	bool on;
+	float from;
+	float switchTime;
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i != "enable" && i != "disable" ) return;
+		from = Level();
+		switchTime = Time.Now;
+		on = i == "enable";
+		switched = true;
+	}
+
+	/// <summary>How far on it is, 0 to 1: fades over its fade in or fade out time once switched.</summary>
+	float Level()
+	{
+		if ( !switched ) return StartDisabled ? 0 : 1;
+		float target = on ? 1 : 0;
+		float d = on ? FadeIn : FadeOut;
+		if ( d <= 0 ) return target;
+		float t = (Time.Now - switchTime) / d;
+		if ( t >= 1 ) return target;
+		return from + (target - from) * t;
+	}
+
+	public float Weight( Vector3 eye )
+	{
+		float w = Level() * MaxWeight;
+		if ( MinFalloff != -1 && MaxFalloff != -1 && MinFalloff != MaxFalloff )
+		{
+			float t = (Vector3.DistanceBetween( eye, WorldPosition ) - MinFalloff) / (MaxFalloff - MinFalloff);
+			if ( t < 0 ) t = 0;
+			if ( t > 1 ) t = 1;
+			w *= 1 - t;
+		}
+		return w;
+	}
+}
+
+/// <summary>A func_areaportalwindow's window brush: a cheap stand-in for the room behind it. As in Source
+/// (C_FuncAreaPortalWindow::GetDistanceBlend) its opacity follows the distance to it: TranslucencyLimit up to FadeStart,
+/// rising to fully solid at FadeEnd. At zero it isn't drawn at all.</summary>
+public class MapFadeBrush : Component
+{
+	[Property] public float FadeStart { get; set; } = 128;
+	[Property] public float FadeEnd { get; set; } = 512;
+	[Property] public float TranslucencyLimit { get; set; } = 0;
+	float alpha = -1;
+	List<MeshComponent> drawn;
+	List<Color> tints;
+
+	protected override void OnUpdate()
+	{
+		if ( drawn == null )
+		{
+			drawn = new List<MeshComponent>();
+			tints = new List<Color>();
+			foreach ( MeshComponent m in GameObject.Components.GetAll<MeshComponent>( FindMode.EverythingInSelfAndDescendants ) )
+				if ( m.RenderType != ModelRenderer.ShadowRenderType.Off && !m.HideInGame ) { drawn.Add( m ); tints.Add( m.Color ); }
+		}
+		CameraComponent cam = Scene.Camera;
+		if ( cam == null ) return;
+		BBox b = GameObject.GetBounds();
+		Vector3 c = cam.WorldPosition;
+		Vector3 p = new Vector3( Math.Clamp( c.x, b.Mins.x, b.Maxs.x ), Math.Clamp( c.y, b.Mins.y, b.Maxs.y ), Math.Clamp( c.z, b.Mins.z, b.Maxs.z ) );
+		float d = c.Distance( p );
+		float a = FadeEnd > FadeStart ? TranslucencyLimit + (d - FadeStart) / (FadeEnd - FadeStart) * (1 - TranslucencyLimit) : (d >= FadeEnd ? 1 : TranslucencyLimit);
+		a = Math.Clamp( a, Math.Clamp( TranslucencyLimit, 0, 1 ), 1 );
+		if ( Math.Abs( a - alpha ) < 0.01f ) return;
+		alpha = a;
+		for ( int i = 0; i < drawn.Count; i++ )
+		{
+			// ShadowsOnly keeps it out of the game view (Off only stops its shadows); the tint's alpha fades the rest
+			drawn[i].RenderType = a > 0.01f ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
+			Color t = tints[i];
+			drawn[i].Color = new Color( t.r, t.g, t.b, t.a * a );
+		}
+	}
+}
+
+/// <summary>path_track: one corner of a train's path. Trains move from corner to corner and fire OnPass at each.</summary>
+public class MapPathTrack : MapEntity
+{
+	[Property] public string Next { get; set; } = "";
+	[Property] public string AltPath { get; set; } = "";
+	[Property] public float Speed { get; set; } = 0;
+	[Property] public bool Disabled { get; set; } = false;
+	[Property] public bool FireOnce { get; set; } = false;
+	[Property] public bool Teleport { get; set; } = false;
+	[Property, TextArea] public string OnPass { get; set; } = "";
+	[Property, TextArea] public string OnTeleport { get; set; } = "";
+
+	bool useAlt;
+	bool fired;
+
+	public MapPathTrack NextNode()
+	{
+		string n = Next;
+		if ( useAlt && AltPath != "" ) n = AltPath;
+		return FindEntity( Scene, n ) as MapPathTrack;
+	}
+
+	public MapPathTrack PrevNode()
+	{
+		foreach ( MapPathTrack p in Scene.GetAllComponents<MapPathTrack>() )
+			if ( p != this && p.NextNode() == this ) return p;
+		return null;
+	}
+
+	public void Passed( GameObject train )
+	{
+		if ( FireOnce && fired ) return;
+		fired = true;
+		Fire( OnPass, train );
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "enablepath" ) Disabled = false;
+		else if ( i == "disablepath" ) Disabled = true;
+		else if ( i == "togglepath" ) Disabled = !Disabled;
+		else if ( i == "enablealternatepath" ) useAlt = true;
+		else if ( i == "disablealternatepath" ) useAlt = false;
+		else if ( i == "togglealternatepath" ) useAlt = !useAlt;
+	}
+}
+
+/// <summary>func_tanktrain / func_tracktrain: rides along its path_track chain, carrying everything parented to it (an elevator, a lift, a shuttle).</summary>
+public class MapTrain : MapEntity
+{
+	[Property] public string FirstPath { get; set; } = "";
+	[Property] public float MaxSpeed { get; set; } = 100;
+	[Property] public float InitialSpeed { get; set; } = 0;
+	[Property] public float Height { get; set; } = 0;
+	[Property, TextArea] public string OnTrainStart { get; set; } = "";
+	[Property, TextArea] public string OnNext { get; set; } = "";
+	[Property] public string StartSound { get; set; } = "";
+	[Property] public string MoveSound { get; set; } = "";
+	[Property] public string StopSound { get; set; } = "";
+
+	MapPathTrack current;
+	MapPathTrack goal;
+	bool ready;
+	bool moving;
+	bool forward = true;
+	float speed;
+
+	void Init()
+	{
+		ready = true;
+		current = FindEntity( Scene, FirstPath ) as MapPathTrack;
+		if ( current == null ) return;
+		WorldPosition = current.WorldPosition + Vector3.Up * Height;
+		goal = current.NextNode();
+		if ( goal == null ) goal = current;
+		speed = MathF.Abs( InitialSpeed );
+		forward = InitialSpeed >= 0;
+		if ( speed > 0 ) Begin();
+	}
+
+	void Begin()
+	{
+		if ( current == null || speed <= 0 ) return;
+		if ( !moving )
+		{
+			if ( MoveSound != "" ) PlaySound( MoveSound ); else PlaySound( StartSound );
+			Fire( OnTrainStart, GameObject );
+		}
+		moving = true;
+	}
+
+	void Halt()
+	{
+		if ( !moving ) return;
+		moving = false;
+		StopMoveSound();
+		PlaySound( StopSound );
+	}
+
+	/// <summary>Points the train the given way: between two corners it turns back toward the one it left.</summary>
+	void Face( bool fwd )
+	{
+		if ( current == null ) return;
+		if ( fwd != forward )
+		{
+			forward = fwd;
+			if ( goal != null && goal != current ) { MapPathTrack t = goal; goal = current; current = t; return; }
+		}
+		if ( goal == null || goal == current )
+		{
+			MapPathTrack n = forward ? current.NextNode() : current.PrevNode();
+			// at the end of the line: head for the last corner, which logic may have moved
+			goal = n != null && !n.Disabled ? n : current;
+		}
+	}
+
+	protected override void Tick()
+	{
+		if ( IsProxy ) return;
+		if ( !ready ) Init();
+		if ( !moving || goal == null ) return;
+		Vector3 target = goal.WorldPosition + Vector3.Up * Height;
+		Vector3 delta = target - WorldPosition;
+		float dist = delta.Length;
+		// a train in the 3D skybox is scaled up with it: its speed too
+		float step = speed * WorldScale.x * Time.Delta;
+		if ( dist > step && dist > 0.01f ) { WorldPosition = WorldPosition + delta * (step / dist); return; }
+		WorldPosition = target;
+		MapPathTrack at = goal;
+		current = at;
+		if ( at.Speed > 0 ) speed = at.Speed;
+		at.Passed( GameObject );
+		Fire( OnNext, GameObject );
+		MapPathTrack n = forward ? at.NextNode() : at.PrevNode();
+		if ( n == null || n.Disabled ) { goal = at; Halt(); return; }
+		goal = n;
+		if ( n.Teleport ) { WorldPosition = n.WorldPosition + Vector3.Up * Height; }
+	}
+
+	static float Num( string s )
+	{
+		float f = 0;
+		float.TryParse( s.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f );
+		return f;
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		if ( !ready ) Init();
+		string i = input.ToLower();
+		if ( i == "startforward" ) { speed = MaxSpeed; Face( true ); Begin(); }
+		else if ( i == "startbackward" ) { speed = MaxSpeed; Face( false ); Begin(); }
+		else if ( i == "stop" ) Halt();
+		else if ( i == "toggle" ) { if ( moving ) Halt(); else { speed = MaxSpeed; Face( forward ); Begin(); } }
+		else if ( i == "resume" ) { if ( speed <= 0 ) speed = MaxSpeed; Face( forward ); Begin(); }
+		else if ( i == "reverse" ) { Face( !forward ); }
+		else if ( i == "setspeed" || i == "setspeeddir" || i == "setspeedreal" || i == "setspeeddiraccel" )
+		{
+			float v = Num( param );
+			speed = i == "setspeedreal" ? MathF.Abs( v ) : MathF.Abs( v ) * MaxSpeed;
+			if ( i != "setspeed" && i != "setspeedreal" && v != 0 ) Face( v > 0 );
+			else Face( forward );
+			if ( speed > 0 ) Begin(); else Halt();
+		}
+		else if ( i == "teleporttopathtrack" || i == "moveto" || i == "movetopathnode" )
+		{
+			MapPathTrack p = FindEntity( Scene, param.Trim() ) as MapPathTrack;
+			if ( p == null ) return;
+			if ( i == "teleporttopathtrack" ) { WorldPosition = p.WorldPosition + Vector3.Up * Height; current = p; goal = forward ? p.NextNode() : p.PrevNode(); if ( goal == null ) goal = p; }
+			else { goal = p; speed = MaxSpeed; Begin(); }
+		}
+	}
+}
+
+/// <summary>logic_measure_movement: copies how one object moves relative to a reference onto another (often a path corner, to steer a train).</summary>
+public class MapMeasureMovement : MapEntity
+{
+	[Property] public string MeasureTarget { get; set; } = "";
+	[Property] public string MeasureReference { get; set; } = "";
+	[Property] public string Target { get; set; } = "";
+	[Property] public string TargetReference { get; set; } = "";
+	[Property] public float TargetScale { get; set; } = 1;
+	[Property] public int MeasureType { get; set; } = 0;
+
+	bool disabled;
+
+	GameObject Resolve( string name )
+	{
+		if ( name == null || name == "" ) return null;
+		string n = name.ToLower();
+		if ( n == "!player" ) { foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() ) return p.GameObject; return null; }
+		MapEntity e = FindEntity( Scene, name );
+		if ( e != null ) return e.GameObject;
+		GameObject a = null;
+		if ( Aliases.TryGetValue( n, out a ) ) return a;
+		return null;
+	}
+
+	protected override void Tick()
+	{
+		if ( IsProxy || disabled ) return;
+		GameObject m = Resolve( MeasureTarget );
+		GameObject mr = Resolve( MeasureReference );
+		GameObject t = Resolve( Target );
+		GameObject tr = Resolve( TargetReference );
+		if ( m == null || mr == null || t == null || tr == null ) return;
+		Rotation inv = mr.WorldRotation.Inverse;
+		Vector3 local = (inv * (m.WorldPosition - mr.WorldPosition)) * TargetScale;
+		t.WorldPosition = tr.WorldPosition + tr.WorldRotation * local;
+		t.WorldRotation = tr.WorldRotation * (inv * m.WorldRotation);
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		string v = param.Trim();
+		if ( i == "setmeasuretarget" ) MeasureTarget = v;
+		else if ( i == "setmeasurereference" ) MeasureReference = v;
+		else if ( i == "settarget" ) Target = v;
+		else if ( i == "settargetreference" ) TargetReference = v;
+		else if ( i == "settargetscale" ) { float f = 1; float.TryParse( v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f ); TargetScale = f; }
+		else if ( i == "enable" ) disabled = false;
+		else if ( i == "disable" ) disabled = true;
+	}
+}
+
+/// <summary>ambient_generic: a sound the map plays, stops or toggles by outputs (or that plays from the start).</summary>
+public class MapSound : MapEntity
+{
+	[Property] public string Sound { get; set; } = "";
+	[Property] public float Radius { get; set; } = 1250;
+	[Property] public float Volume { get; set; } = 1;
+	[Property] public bool Everywhere { get; set; }
+	[Property] public bool StartSilent { get; set; }
+	[Property] public bool Once { get; set; }
+
+	SoundHandle handle;
+	bool started;
+
+	protected override void Tick()
+	{
+		if ( started ) return;
+		started = true;
+		if ( !StartSilent ) Play();
+	}
+
+	void Play()
+	{
+		Stop();
+		if ( Sound == null || Sound == "" ) return;
+		handle = Everywhere ? Sandbox.Sound.Play( Sound ) : Sandbox.Sound.Play( Sound, WorldPosition );
+		if ( handle == null ) return;
+		handle.Volume = Volume;
+		if ( !Everywhere ) handle.Distance = Radius;
+	}
+
+	void Stop()
+	{
+		if ( handle == null ) return;
+		handle.Stop( 0.1f );
+		handle = null;
+	}
+
+	bool Playing()
+	{
+		return handle != null && handle.IsPlaying;
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "playsound" ) Play();
+		else if ( i == "stopsound" ) Stop();
+		else if ( i == "togglesound" ) { if ( Playing() ) Stop(); else Play(); }
+		else if ( i == "volume" )
+		{
+			float v = 0;
+			if ( float.TryParse( param.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v ) )
+			{
+				Volume = v / 10f;
+				if ( handle != null ) handle.Volume = Volume;
+			}
+		}
+	}
+
+	protected override void OnDestroy()
+	{
+		Stop();
+	}
+}
+
+/// <summary>env_fade: fades the screen to a colour (or from it), holds, then clears.</summary>
+public class MapFade : MapEntity
+{
+	[Property] public Color FadeColor { get; set; } = Color.Black;
+	[Property] public float Duration { get; set; } = 2;
+	[Property] public float HoldTime { get; set; }
+	[Property] public bool FadeFrom { get; set; }
+	[Property] public bool StayOut { get; set; }
+
+	float startTime = -1;
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		if ( input.ToLower() == "fade" ) startTime = Time.Now;
+	}
+
+	/// <summary>How dark this fade makes the screen right now (0 to 1).</summary>
+	public float Alpha()
+	{
+		if ( startTime < 0 ) return 0;
+		float t = Time.Now - startTime;
+		float d = Duration > 0.001f ? Duration : 0.001f;
+		float a;
+		if ( FadeFrom )
+		{
+			// starts at the colour, holds, then clears over the duration
+			if ( t < HoldTime ) a = 1;
+			else a = 1 - (t - HoldTime) / d;
+		}
+		// fades to the colour over the duration, holds, then clears (or stays)
+		else if ( t < d ) a = t / d;
+		else a = StayOut || t < d + HoldTime ? 1 : 0;
+		return a > 0 ? a * FadeColor.a : 0;
+	}
+
+	ColorAdjustments adjust;
+
+	// several fades can overlap (a fade out, then a fade in started before it ends): the first one in the scene
+	// draws the darkest of them all, through one colour adjustment on the camera
+	protected override void OnUpdate()
+	{
+		if ( Scene.IsEditor ) return;
+		MapFade first = null;
+		float a = 0;
+		foreach ( MapFade f in Scene.GetAllComponents<MapFade>() )
+		{
+			if ( first == null ) first = f;
+			float fa = f.Alpha();
+			if ( fa > a ) a = fa;
+		}
+		if ( first != this ) return;
+		CameraComponent cam = Scene.Camera;
+		if ( a <= 0 || cam == null )
+		{
+			if ( adjust != null ) { adjust.Destroy(); adjust = null; }
+			return;
+		}
+		if ( adjust == null || !adjust.IsValid )
+		{
+			adjust = cam.GameObject.Components.Create<ColorAdjustments>();
+			adjust.Saturation = 1;
+			adjust.Contrast = 1;
+			adjust.HueRotate = 0;
+		}
+		adjust.Blend = 1;
+		adjust.Brightness = 1 - a;
+	}
+}
+
+/// <summary>A named light the map switches (light, light_spot with TurnOn/TurnOff): GMod keeps its light in a
+/// separate lightmap style, so here it is a realtime light, on or off.</summary>
+public class MapLight : MapEntity
+{
+	[Property] public bool StartOn { get; set; } = true;
+
+	bool started;
+	bool on = true;
+
+	protected override void Tick()
+	{
+		if ( started ) return;
+		started = true;
+		Set( StartOn );
+	}
+
+	void Set( bool v )
+	{
+		on = v;
+		foreach ( Light l in GameObject.Components.GetAll<Light>( FindMode.EverythingInSelf ) ) l.Enabled = v;
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "turnon" ) Set( true );
+		else if ( i == "turnoff" ) Set( false );
+		else if ( i == "toggle" ) Set( !on );
+	}
+}
+
+/// <summary>func_useableladder's ends: a climbing player who reaches the top (or bottom) is moved to the nearest
+/// info_ladder_dismount there, as Source does, instead of having to scramble off the ladder trigger.</summary>
+public class MapLadder : Component
+{
+	[Property] public Vector3 Top { get; set; }
+	[Property] public Vector3 Bottom { get; set; }
+	[Property] public string Dismounts { get; set; } = "";
+
+	List<Vector3> points;
+
+	protected override void OnFixedUpdate()
+	{
+		if ( Scene.IsEditor ) return;
+		if ( points == null )
+		{
+			points = new List<Vector3>();
+			string[] parts = Dismounts.Split( ';' );
+			for ( int i = 0; i < parts.Length; i++ )
+			{
+				string[] c = parts[i].Split( ',' );
+				if ( c.Length < 3 ) continue;
+				float x = 0, y = 0, z = 0;
+				float.TryParse( c[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out x );
+				float.TryParse( c[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out y );
+				float.TryParse( c[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out z );
+				points.Add( new Vector3( x, y, z ) );
+			}
+		}
+		foreach ( PlayerController pc in Scene.GetAllComponents<PlayerController>() )
+		{
+			if ( !pc.IsClimbing ) continue;
+			Vector3 p = pc.WorldPosition;
+			// on this ladder: close to its line
+			Vector3 flat = new Vector3( p.x - Top.x, p.y - Top.y, 0 );
+			if ( flat.Length > 48 || p.z < Bottom.z - 48 || p.z > Top.z + 72 ) continue;
+			float vz = pc.Body != null ? pc.Body.Velocity.z : 0;
+			Vector3 end;
+			if ( p.z >= Top.z - 2 && vz > 0 ) end = Top;
+			else if ( p.z <= Bottom.z + 2 && vz < 0 ) end = Bottom;
+			else continue;
+			// the nearest dismount point at that end
+			int best = -1;
+			float bestD = 160;
+			for ( int i = 0; i < points.Count; i++ )
+			{
+				float d = points[i].Distance( end );
+				if ( d < bestD ) { bestD = d; best = i; }
+			}
+			if ( best < 0 ) continue;
+			pc.WorldPosition = points[best] + Vector3.Up * 2;
+			if ( pc.Body != null ) pc.Body.Velocity = Vector3.Zero;
+		}
+	}
+}
+
+/// <summary>env_sprite, point_spotlight, env_laser: shown and hidden by their inputs, like Source's TurnOn/ShowSprite.</summary>
+public class MapRenderToggle : MapEntity
+{
+	[Property] public bool StartOn { get; set; } = true;
+
+	bool started;
+	bool on = true;
+
+	protected override void Tick()
+	{
+		if ( started ) return;
+		started = true;
+		Set( StartOn );
+	}
+
+	void Set( bool v )
+	{
+		on = v;
+		foreach ( SpriteRenderer r in GameObject.Components.GetAll<SpriteRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
+		foreach ( LineRenderer r in GameObject.Components.GetAll<LineRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "turnon" || i == "showsprite" || i == "lighton" ) Set( true );
+		else if ( i == "turnoff" || i == "hidesprite" || i == "lightoff" ) Set( false );
+		else if ( i == "toggle" || i == "togglesprite" ) Set( !on );
+	}
+}
+
+/// <summary>point_template: the entities it names are hidden at the start (unless kept) and a copy of them is spawned
+/// on ForceSpawn, as Source re-creates them.</summary>
+public class MapTemplate : MapEntity
+{
+	[Property] public string Templates { get; set; } = "";
+	[Property] public bool KeepTemplates { get; set; }
+	[Property, TextArea] public string OnEntitySpawned { get; set; } = "";
+
+	List<GameObject> originals;
+
+	protected override void Tick()
+	{
+		if ( originals != null ) return;
+		originals = new List<GameObject>();
+		string[] names = Templates.Split( ',' );
+		for ( int n = 0; n < names.Length; n++ )
+		{
+			if ( names[n] == "" ) continue;
+			string want = names[n].ToLower();
+			foreach ( MapEntity e in Scene.GetAllComponents<MapEntity>() )
+			{
+				if ( e.TargetName.ToLower() != want || originals.Contains( e.GameObject ) ) continue;
+				originals.Add( e.GameObject );
+			}
+		}
+		if ( !KeepTemplates ) for ( int k = 0; k < originals.Count; k++ ) originals[k].Enabled = false;
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		if ( input.ToLower() != "forcespawn" ) return;
+		if ( originals == null ) Tick();
+		for ( int k = 0; k < originals.Count; k++ )
+		{
+			GameObject src = originals[k];
+			if ( src == null || !src.IsValid ) continue;
+			GameObject copy = src.Clone( src.WorldTransform, null, true, null );
+		}
+		Fire( OnEntitySpawned, activator );
+	}
+}
+
+/// <summary>func_areaportal / func_areaportalwindow: one areaportal of the map, open or closed. A door's portal is open
+/// from the moment the door starts opening until it has fully closed (as Source's doors set it); otherwise the
+/// Open / Close / Toggle inputs set it. A window's portal is open while the viewer is within FadeDist of it.</summary>
+public class MapAreaPortal : MapEntity
+{
+	[Property] public int PortalKey { get; set; }
+	/// <summary>The door this portal follows (its "target").</summary>
+	[Property] public string Door { get; set; } = "";
+	[Property] public bool StartOpen { get; set; } = true;
+	/// <summary>func_areaportalwindow: the distance beyond which the window is solid and the portal closed (0 = not a window).</summary>
+	[Property] public float FadeDist { get; set; }
+
+	bool open;
+	bool started;
+	List<MapEntity> doors;
+
+	protected override void OnStart() { open = StartOpen; started = true; }
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "open" ) open = true;
+		else if ( i == "close" ) open = false;
+		else if ( i == "toggle" ) open = !open;
+	}
+
+	/// <summary>Whether the portal is open now (windows are decided by MapVisibility, which knows where the portal is).</summary>
+	public bool IsOpen()
+	{
+		if ( !started ) { open = StartOpen; started = true; }
+		if ( Door == "" ) return open;
+		if ( doors == null )
+		{
+			doors = new List<MapEntity>();
+			string n = Door.ToLower();
+			foreach ( MapEntity e in Scene.GetAllComponents<MapEntity>() )
+				if ( e.TargetName.ToLower() == n && (e is MapMover || e is MapDoorRotating) ) doors.Add( e );
+		}
+		if ( doors.Count == 0 ) return open;
+		for ( int k = 0; k < doors.Count; k++ )
+		{
+			MapMover m = doors[k] as MapMover;
+			if ( m != null && (m.Position > 0.0001f || m.Goal > 0) ) return true;
+			MapDoorRotating r = doors[k] as MapDoorRotating;
+			if ( r != null && (MathF.Abs( r.Angle ) > 0.01f || MathF.Abs( r.Goal ) > 0.01f) ) return true;
+		}
+		return false;
+	}
+}
+
+/// <summary>Source's entity visibility (CServerNetworkProperty::IsInPVS): an entity is sent to, and so drawn by, a
+/// player only when the player's area connects to one of the entity's two areas through open areaportals. Maps rely on
+/// it: a huge prop such as a sky dome that passes through closed rooms never shows inside them. The entity's areas are
+/// found as the engine finds them (CM_BoxLeafnums over its bounds, at most 128 leaves: the first area, then the last
+/// different one). Everything comes from the map's own BSP tree, leaf areas and areaportals.</summary>
+public class MapVisibility : Component
+{
+	[Property] public string DataPath { get; set; } = "";
+
+	const string HiddenTag = "mp_areahidden";
+	float[] nx; float[] ny; float[] nz; float[] nd; int[] c0; int[] c1;
+	int[] leafArea;
+	int[] pKey; int[] pA; int[] pB; Vector3[] pMin; Vector3[] pMax;
+	int areaCount;
+	bool loaded;
+	bool failed;
+	List<GameObject> ents = new List<GameObject>();
+	List<int> entA1 = new List<int>();
+	List<int> entA2 = new List<int>();
+	List<bool> entHidden = new List<bool>();
+	List<MapAreaPortal> portals = new List<MapAreaPortal>();
+
+	bool Load()
+	{
+		if ( !FileSystem.Mounted.FileExists( DataPath ) ) { Log.Warning( "MapPorter: visibility file not found: " + DataPath ); return false; }
+		string[] lines = FileSystem.Mounted.ReadAllText( DataPath ).Split( '\n' );
+		int li = 1;
+		int n = int.Parse( lines[li++].Split( ' ' )[1] );
+		nx = new float[n]; ny = new float[n]; nz = new float[n]; nd = new float[n]; c0 = new int[n]; c1 = new int[n];
+		for ( int i = 0; i < n; i++ )
+		{
+			string[] t = lines[li++].Split( ' ' );
+			nx[i] = float.Parse( t[0], System.Globalization.CultureInfo.InvariantCulture );
+			ny[i] = float.Parse( t[1], System.Globalization.CultureInfo.InvariantCulture );
+			nz[i] = float.Parse( t[2], System.Globalization.CultureInfo.InvariantCulture );
+			nd[i] = float.Parse( t[3], System.Globalization.CultureInfo.InvariantCulture );
+			c0[i] = int.Parse( t[4] ); c1[i] = int.Parse( t[5] );
+		}
+		int m = int.Parse( lines[li++].Split( ' ' )[1] );
+		leafArea = new int[m];
+		int k = 0;
+		while ( k < m )
+		{
+			string[] t = lines[li++].Split( ' ', StringSplitOptions.RemoveEmptyEntries );
+			for ( int j = 0; j < t.Length && k < m; j++ ) { leafArea[k] = int.Parse( t[j] ); if ( leafArea[k] + 1 > areaCount ) areaCount = leafArea[k] + 1; k++; }
+		}
+		int p = int.Parse( lines[li++].Split( ' ' )[1] );
+		pKey = new int[p]; pA = new int[p]; pB = new int[p]; pMin = new Vector3[p]; pMax = new Vector3[p];
+		for ( int i = 0; i < p; i++ )
+		{
+			string[] t = lines[li++].Split( ' ' );
+			pKey[i] = int.Parse( t[0] ); pA[i] = int.Parse( t[1] ); pB[i] = int.Parse( t[2] );
+			if ( pA[i] + 1 > areaCount ) areaCount = pA[i] + 1;
+			if ( pB[i] + 1 > areaCount ) areaCount = pB[i] + 1;
+			pMin[i] = new Vector3( F( t[3] ), F( t[4] ), F( t[5] ) );
+			pMax[i] = new Vector3( F( t[6] ), F( t[7] ), F( t[8] ) );
+		}
+		return true;
+	}
+
+	static float F( string s ) { return float.Parse( s, System.Globalization.CultureInfo.InvariantCulture ); }
+
+	int LeafAt( Vector3 v )
+	{
+		int node = 0;
+		while ( node >= 0 ) node = nx[node] * v.x + ny[node] * v.y + nz[node] * v.z - nd[node] >= 0 ? c0[node] : c1[node];
+		return -1 - node;
+	}
+
+	// CM_BoxLeafnums_r: front child first where the box straddles a plane
+	void BoxLeaves( int node, Vector3 mins, Vector3 maxs, List<int> outLeaves )
+	{
+		while ( true )
+		{
+			if ( outLeaves.Count >= 128 ) return;
+			if ( node < 0 ) { outLeaves.Add( -1 - node ); return; }
+			float a = nx[node], b = ny[node], c = nz[node];
+			float dmin = a * (a > 0 ? mins.x : maxs.x) + b * (b > 0 ? mins.y : maxs.y) + c * (c > 0 ? mins.z : maxs.z) - nd[node];
+			float dmax = a * (a > 0 ? maxs.x : mins.x) + b * (b > 0 ? maxs.y : mins.y) + c * (c > 0 ? maxs.z : mins.z) - nd[node];
+			if ( dmin >= 0 ) node = c0[node];
+			else if ( dmax < 0 ) node = c1[node];
+			else { BoxLeaves( c0[node], mins, maxs, outLeaves ); node = c1[node]; }
+		}
+	}
+
+	void Setup()
+	{
+		loaded = true;
+		if ( !Load() ) { failed = true; return; }
+		GameObject root = null;
+		foreach ( GameObject g in Scene.Children ) if ( g.Name == "Entities" ) { root = g; break; }
+		if ( root == null ) { failed = true; return; }
+		foreach ( MapAreaPortal ap in Scene.GetAllComponents<MapAreaPortal>() ) portals.Add( ap );
+		List<int> leaves = new List<int>();
+		foreach ( GameObject g in root.Children )
+		{
+			if ( g.GetComponent<MapAreaPortal>() != null ) continue;
+			BBox bb = g.GetBounds();
+			if ( bb.Size.Length < 0.01f ) continue;
+			leaves.Clear();
+			BoxLeaves( 0, bb.Mins, bb.Maxs, leaves );
+			int a1 = 0, a2 = 0;
+			for ( int i = 0; i < leaves.Count; i++ )
+			{
+				int ar = leafArea[leaves[i]];
+				if ( ar == 0 ) continue;
+				if ( a1 != 0 && a1 != ar ) a2 = ar; else a1 = ar;
+			}
+			if ( a1 == 0 ) continue;
+			ents.Add( g ); entA1.Add( a1 ); entA2.Add( a2 ); entHidden.Add( false );
+		}
+		Log.Info( "MapPorter: visibility of " + ents.Count + " entities follows " + portals.Count + " areaportals" );
+	}
+
+	bool PortalOpen( int key, Vector3 eye, int index )
+	{
+		for ( int i = 0; i < portals.Count; i++ )
+		{
+			MapAreaPortal ap = portals[i];
+			if ( ap.PortalKey != key ) continue;
+			if ( ap.FadeDist > 0 )
+			{
+				Vector3 q = new Vector3( Math.Clamp( eye.x, pMin[index].x, pMax[index].x ), Math.Clamp( eye.y, pMin[index].y, pMax[index].y ), Math.Clamp( eye.z, pMin[index].z, pMax[index].z ) );
+				return eye.Distance( q ) < ap.FadeDist;
+			}
+			return ap.IsOpen();
+		}
+		// a portal no entity controls stays open
+		return true;
+	}
+
+	protected override void OnUpdate()
+	{
+		if ( Scene.IsEditor ) return;
+		if ( !loaded ) Setup();
+		if ( failed ) return;
+		CameraComponent cam = Scene.Camera;
+		if ( cam == null ) return;
+		if ( !cam.RenderExcludeTags.Has( HiddenTag ) ) cam.RenderExcludeTags.Add( HiddenTag );
+		Vector3 eye = cam.WorldPosition;
+		int start = leafArea[LeafAt( eye )];
+		bool[] reach = new bool[areaCount];
+		bool all = start == 0;
+		if ( !all )
+		{
+			// flood through open areaportals, as the engine's area flood numbers do
+			reach[start] = true;
+			bool grew = true;
+			while ( grew )
+			{
+				grew = false;
+				for ( int i = 0; i < pKey.Length; i++ )
+				{
+					if ( reach[pA[i]] == reach[pB[i]] ) continue;
+					if ( !PortalOpen( pKey[i], eye, i ) ) continue;
+					reach[pA[i]] = true; reach[pB[i]] = true; grew = true;
+				}
+			}
+		}
+		for ( int i = 0; i < ents.Count; i++ )
+		{
+			GameObject g = ents[i];
+			if ( !g.IsValid ) continue;
+			bool hide = !all && !reach[entA1[i]] && (entA2[i] == 0 || !reach[entA2[i]]);
+			if ( hide == entHidden[i] ) continue;
+			entHidden[i] = hide;
+			g.Tags.Set( HiddenTag, hide );
+		}
+	}
+}

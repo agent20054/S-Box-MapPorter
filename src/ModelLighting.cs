@@ -1,0 +1,169 @@
+using System.Numerics;
+
+namespace MapPorter;
+
+/// <summary>The direct light GMod's engine adds to models at run time from the map's compiled lights (the worldlights
+/// lump): vrad's leaf ambient holds only bounced light, sky ambient and faint surface lights, so a prop that isn't a
+/// static prop (those have their own baked vertex lighting) is lit by the leaf ambient plus these, as in the engine.</summary>
+sealed class ModelLighting
+{
+	readonly BspWorld world;
+	readonly List<(BspWorld.WorldLight L, float Radius)> local = [];
+	readonly List<BspWorld.WorldLight> suns = [];
+	readonly Dictionary<(int, int, int), List<int>> cells = [];
+	const float Cell = 512;
+	// what the engine leaves out as too faint to matter (lightmap units)
+	const float Floor = 0.002f;
+
+	public int LightCount => local.Count + suns.Count;
+
+	public ModelLighting( BspWorld world, BspWorld.WorldLight[] lights )
+	{
+		this.world = world;
+		foreach ( var l in lights )
+		{
+			var maxI = MathF.Max( l.Intensity.X, MathF.Max( l.Intensity.Y, l.Intensity.Z ) );
+			if ( maxI <= 0 ) continue;
+			switch ( l.Type )
+			{
+				case 3: suns.Add( l ); break; // emit_skylight
+				case 0: // emit_surface: faint ones are already in the leaf ambient (vrad IsLeafAmbientSurfaceLight)
+					if ( maxI / (512f * 512f) < 0.005f ) break;
+					local.Add( (l, l.Radius > 0 ? l.Radius : MathF.Sqrt( maxI / Floor )) );
+					break;
+				case 1: case 2: // point, spot
+				{
+					var r = l.Radius;
+					if ( r <= 0 )
+					{
+						// where 1 / (c + l d + q d^2) brings it under the floor
+						var target = maxI / Floor - l.Constant;
+						r = l.Quadratic > 1e-9f ? (-l.Linear + MathF.Sqrt( l.Linear * l.Linear + 4 * l.Quadratic * MathF.Max( 0, target ) )) / (2 * l.Quadratic)
+							: l.Linear > 1e-9f ? target / l.Linear : 16384;
+					}
+					local.Add( (l, Math.Clamp( r, 16, 16384 )) );
+					break;
+				}
+			}
+		}
+		for ( var i = 0; i < local.Count; i++ )
+		{
+			var (l, r) = local[i];
+			var lo = Key( l.Origin - new Vector3( r ) ); var hi = Key( l.Origin + new Vector3( r ) );
+			if ( (long)(hi.Item1 - lo.Item1 + 1) * (hi.Item2 - lo.Item2 + 1) * (hi.Item3 - lo.Item3 + 1) > 4096 ) { hi = lo = (int.MinValue, 0, 0); }
+			if ( lo.Item1 == int.MinValue ) { Global.Add( i ); continue; }
+			for ( var x = lo.Item1; x <= hi.Item1; x++ )
+				for ( var y = lo.Item2; y <= hi.Item2; y++ )
+					for ( var z = lo.Item3; z <= hi.Item3; z++ )
+					{
+						if ( !cells.TryGetValue( (x, y, z), out var list ) ) cells[(x, y, z)] = list = [];
+						list.Add( i );
+					}
+		}
+	}
+
+	readonly List<int> Global = [];
+
+	static (int, int, int) Key( Vector3 p ) => ((int)MathF.Floor( p.X / Cell ), (int)MathF.Floor( p.Y / Cell ), (int)MathF.Floor( p.Z / Cell ));
+
+	// s&box face order +X +Y +Z -X -Y -Z
+	static readonly Vector3[] Faces = [Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ, -Vector3.UnitX, -Vector3.UnitY, -Vector3.UnitZ];
+
+	/// <summary>Adds the lights that reach p (not blocked by the world) to cube[at..at+6], each face by its cosine to the
+	/// light, as the engine folds world lights into a model's ambient cube.</summary>
+	public void AddDirect( Vector3 p, Vector3[] cube, int at )
+	{
+		foreach ( var (l, dir, color) in LightsAt( p ) ) Add( cube, at, dir, color );
+	}
+
+	// how many lights the engine draws a model with one by one; the rest go into its ambient cube
+	const int MaxModelLights = 4;
+
+	/// <summary>Adds the lights of a model whose lighting origin is `origin`. The engine picks a model's lights, and tests
+	/// that they aren't blocked, at that one point, but the strongest ones then light each vertex from where the vertex is:
+	/// a light next to a far away "lightingorigin" hardly reaches the model itself.</summary>
+	public void AddModelDirect( Vector3 origin, IReadOnlyList<(Vector3 P, Vector3 N)> vertices, Vector3[] cube )
+	{
+		var lights = LightsAt( origin ).OrderByDescending( x => x.Color.X * 0.299f + x.Color.Y * 0.587f + x.Color.Z * 0.114f ).ToList();
+		for ( var i = 0; i < lights.Count; i++ )
+		{
+			var (l, dir, color) = lights[i];
+			if ( i >= MaxModelLights || l.Type == 3 || vertices.Count == 0 ) { Add( cube, 0, dir, color ); continue; }
+			for ( var f = 0; f < 6; f++ )
+			{
+				// each face of the cube is what the vertices facing that way get
+				float sum = 0, weight = 0;
+				foreach ( var (p, n) in vertices )
+				{
+					var facing = Vector3.Dot( n, Faces[f] );
+					if ( facing <= 0 ) continue;
+					var w = facing * facing;
+					weight += w;
+					var (ratio, to) = Falloff( l, p );
+					sum += w * ratio * MathF.Max( 0, Vector3.Dot( Faces[f], to ) );
+				}
+				if ( weight > 0 ) cube[f] += l.Intensity * (sum / weight);
+			}
+		}
+	}
+
+	/// <summary>How much of a light reaches a point by distance and cone, and the direction to it.</summary>
+	static (float Ratio, Vector3 Dir) Falloff( BspWorld.WorldLight l, Vector3 p )
+	{
+		var delta = l.Origin - p;
+		var d2 = delta.LengthSquared();
+		var d = MathF.Sqrt( d2 );
+		var dir = d > 1e-3f ? delta / d : Vector3.UnitZ;
+		if ( l.Type == 0 )
+		{
+			var cos = -Vector3.Dot( dir, l.Normal );
+			return (cos <= 0.001f ? 0 : cos / MathF.Max( 1, d2 ), dir);
+		}
+		var ratio = 1f / MathF.Max( 1e-6f, l.Constant + l.Linear * d + l.Quadratic * MathF.Max( 1, d2 ) );
+		if ( l.Type == 2 )
+		{
+			var dot2 = -Vector3.Dot( dir, l.Normal );
+			if ( dot2 <= l.StopDot2 ) return (0, dir);
+			if ( l.Exponent != 0 ) ratio *= MathF.Pow( dot2, l.Exponent );
+			if ( dot2 <= l.StopDot && l.StopDot > l.StopDot2 ) ratio *= (dot2 - l.StopDot2) / (l.StopDot - l.StopDot2);
+		}
+		return (ratio, dir);
+	}
+
+	/// <summary>The lights that reach p, with their direction and what arrives there.</summary>
+	List<(BspWorld.WorldLight L, Vector3 Dir, Vector3 Color)> LightsAt( Vector3 p )
+	{
+		var found = new List<(BspWorld.WorldLight, Vector3, Vector3)>();
+		p = world.OpenNear( p );
+		foreach ( var s in suns )
+		{
+			var toSun = -Vector3.Normalize( s.Normal );
+			if ( world.SeesSky( p, toSun ) ) found.Add( (s, toSun, s.Intensity) );
+		}
+		cells.TryGetValue( Key( p ), out var near );
+		if ( near is not null ) foreach ( var i in near ) One( i );
+		foreach ( var i in Global ) One( i );
+		return found;
+
+		void One( int i )
+		{
+			var (l, radius) = local[i];
+			var d = Vector3.Distance( l.Origin, p );
+			if ( d > radius ) return;
+			var (ratio, dir) = Falloff( l, p );
+			if ( ratio <= 0 || ratio * MathF.Max( l.Intensity.X, MathF.Max( l.Intensity.Y, l.Intensity.Z ) ) < Floor ) return;
+			// blocked by the world? (stop just short of the light, which may sit against a wall)
+			if ( d > 2 && world.TraceSolid( p, l.Origin - dir * 2 ) < 1 ) return;
+			found.Add( (l, dir, l.Intensity * ratio) );
+		}
+	}
+
+	static void Add( Vector3[] cube, int at, Vector3 dir, Vector3 color )
+	{
+		for ( var f = 0; f < 6; f++ )
+		{
+			var t = Vector3.Dot( Faces[f], dir );
+			if ( t > 0 ) cube[at + f] += color * t;
+		}
+	}
+}

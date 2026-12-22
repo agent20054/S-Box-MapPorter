@@ -1,0 +1,128 @@
+# MapPorter: design notes and audit
+
+MapPorter converts a GMod (Source) map into native s&box assets. **The rule:** everything comes from the GMod
+files (BSP, VMT/VTF, MDL, sounds) or reproduces what the Source engine does with them. Nothing is tuned for one map.
+A rule that guesses ("hide what lands here", "scale by x") is a bug to replace, even if it fixes a symptom.
+
+Source lives in `src/` (C# tool) and `src/sbox/*.csx` (runtime scripts copied into the
+s&box project's `Assets/scripts/mapporter/`). Maps done: gm_vexten, rp_coruscantbelow. In progress: rp_republic_base.
+
+## Pipeline (bake)
+1. Content: GMod install + `--content` folders + `--workshop` addons (GMA read in place, cached).
+2. World: compiled BSP faces (already split where brushes overlap) drawn; brushes kept as invisible collision.
+   Displacements, info_overlay, infodecal (R_DecalComputeBasis).
+3. Lighting: GMod's own lightmaps are written into the s&box scene lightmap. s&box unwraps meshes itself, so the
+   first open in the editor saves the layout (MapLightmapProbe), and the next bake fills it. Static props use vrad's
+   per-vertex lighting (sp_N.vhv). Moving props/players use vrad's leaf ambient cubes plus the map's compiled lights
+   (worldlights lump), as the engine does, through LightProbeVolumes (MapAmbientProbes.csx).
+4. Entities: converted to components in MapEntities.csx (doors, buttons, triggers, logic_*, math_counter, trains,
+   path_track, fog controllers, env_fade, ambient_generic, soundscapes, sprites, beams, ladders, switchable lights...).
+5. Materials: VMT to vmat (standard.vfx), VTF to TGA. Models: MDL/VVD/VTX to OBJ + vmdl, animations per bone.
+
+## s&box script limits (csx)
+- No interface members with `in`/ref/generic signatures (so no `Component.IDamageable`: map scripts can't take bullet damage).
+- No `CameraComponent.Hud`. One compile error disables the whole script: every door/button stops at once.
+
+## Audit: rules that are not faithful yet (fix in this order)
+| # | Area | What it does now | Why it's wrong | Replace with |
+|---|------|------------------|----------------|--------------|
+| 1 (done v102) | 3D skybox | Skybox room copied into the world, scaled 16x, and any piece landing in a map area cut away (SkyModel / SkyHidden / SkyPointHidden) | Guess. Source draws the skybox in its own pass behind the world. Caused main door wall, flicker, missing command-window building | **s&box's native `Skybox3D` component** (renders a separate scene behind the world, Scale 16, transform = -sky_camera origin x scale). Write the skybox room to `<map>_skybox.scene`, put the 2D sky in it (s&box takes the 2D sky from the skybox world when one is active). Delete all cutting. |
+| 2 (done v103) | 2D sky | Six faces stitched into an equirect panorama, face layout picked by a seam-scoring search | Guess; visible seams on square skies | Use Source's fixed face orientation (from the engine / a faithful renderer such as noclip.website), sample bilinearly, or build a cube texture directly. Check HDR-compressed faces ($hdrcompressedtexture). |
+| 3 | Reflections | Nearest env_cubemap's average colour folded into the albedo of shiny materials (per-spot material copies) | Approximation | `EnvmapProbe` per env_cubemap with the map's own cubemap VTF as its Texture, bounds = the region nearest it. |
+| 4 (done v105) | Big-model cut | PvsModel: models > 2048 units cut where the model's origin cluster can't see (7x7x7 grid test) | Guess, and doesn't explain GMod: Source still draws a renderable in every leaf its bounds touch | Find why GMod hides the Kamino dome in the range first (fog? missing wall? areaportal?), then remove PvsModel. |
+| 5 (done v105) | Visibility | MapVisibility.csx: Source's CServerNetworkProperty::IsInPVS area rule. Entity areas = CM_BoxLeafnums over its bounds (128 leaves max, first area + last different one); camera area floods through open areaportals (func_areaportal follows its door; window portals open within FadeDist). Data: `<map>_vis.txt` (nodes, leaf areas, portals). PVS cluster check not done yet. | | |
+| 6 | Fade distances | Not converted (fademindist/fademaxdist on 14 entities, static prop fade) | Missing Source feature | Convert to distance-based render toggling. |
+| 7 | Moving-prop light fallback | NearStatic: 8 nearest static props within 768 units when the map has no leaf ambient | Guess | Keep leaf ambient + worldlights only; if missing, say so in the log. |
+| 8 | Water | Dark glossy translucent stand-in | Placeholder | Real water later. |
+| 9 | Detail textures | Off (drew nothing in the editor on gm_vexten) | Missing | Retry with s&box detail mode. |
+| 10 | Damage | Shootable buttons / trigger_hurt damage limited | csx limit | Needs compiled code in the project (the tester to decide). |
+| 11 | Vehicles | prop_vehicle_prisoner_pod (bacta tanks, seats) not converted | Missing | Convert later. |
+
+Necessary approximations (keep): roughness from $envmap (Source has none); unlit materials as fully self-lit
+standard (keeps render-colour tint, which a black albedo broke in v97); lightmap luxel size chosen to fit the atlas.
+
+## Light styles (v106-v107)
+Faces store up to 4 light styles; style 0 = static lights, 32+ = named switchable lights. Each style is a block of luxels,
+x4 for bump-mapped faces (SURF_BUMPLIGHT: flat + 3 bump directions). Styles of switchable lights that start on are added
+into the baked lightmap; their realtime light only lights props/players (BakeLightIndex). Limitation: switching such a
+light off doesn't darken the walls (s&box has one lightmap). Lights that start off stay realtime.
+
+## Things tried and reverted (don't repeat)
+- v89: a second camera for the 3D skybox drew a black sky (use Skybox3D instead, #1).
+- v97: unlit materials with black albedo + tinted self-illum: render colour stopped tinting (hangar doors, decals white).
+- v98-v100: keeping skybox pieces in sky-seeing air: brought back the main door wall (fixed properly by #1).
+- HDR leaf ambient scaled 1150x to match static props: red Kamino. Removed; leaf ambient + worldlights matches within 8%.
+- IDamageable in csx: broke the whole script (v91-v95).
+
+## Status (rp_republic_base, v101)
+Working per the tester: doors, sliding doors, main door, hangar doors (colour), elevators/trains, LAAT (teleport, fade,
+sound), black bars, static prop lighting, sounds/soundscapes, ladders, fog switching.
+Open: square-sky seams (#2), Kamino dome visible in training room/range (#4), command-window building (#1),
+sim room window walled + patchy lights, bacta tanks (#11), range targets (#10).
+
+## Status and handoff (v116, 2026-12-22) — read this first in a new thread
+Working per the tester: everything in the v101 list, plus 3D skybox (native Skybox3D), square-sky seams fixed (v103), Kamino
+dome hidden from rooms (areaportal visibility, v105), sim room lights (light-style lightmaps, v107), sim window
+(additive glass = F_TRANSLUCENT, v109), command window fade (Source func_areaportalwindow curve, v110), domes
+(lightingorigin), citadel wall (tools/toolsblack = solid black, v112), elevator shaft cyan / prop blue tint (cubemap
+colour rounding keeps hue, v114).
+
+## v117 (2026-12-22): root causes of the three problems left open by v116
+Waiting for the tester to confirm in game. The engine source is public: github.com/Facepunch/sbox-public.
+1. **Decals (and bright colours) white: the display, not the decal.** The decal lighting was right (lightmap 0.51,0.67,0.99
+   on a white texture). The sandbox camera applies AgX + auto exposure up to 3x + bloom, which bleach it. GMod shows LDR maps
+   1:1. The bake now writes a "Display" object: infinite PostProcessVolume + Tonemapping Linear (no exposure; HDR maps get
+   Source's 0.5 to 2 range) + Bloom strength 0 on LDR maps. sandbox's DefaultTonemapping steps aside for it.
+   Also: `color_correction` was ignored. Its 32^3 table is now drawn by MapColorCorrection.csx + its shader (up to 4 tables by
+   weight, gamma space). s&box's own ColorGrading LUT isn't used: 16 steps in linear space, 10-20/255 off in dark colours.
+2. **Doors dark.** s&box gives an object the highest priority LightProbeVolume holding its bounds centre. Prop volumes were as
+   big as the prop, so 138 of 140 door panels took their frame's constant light and never saw the threshold probes. Prop
+   volumes are now +-0.5 unit around the exact centre of the prop's mesh box (ModelConverter.Shape), clear of any mover's
+   centre. What moves (doors, animated props, riders, physics) has no volume: threshold probes, then the grid. Volumes are
+   placed at their own middle, as s&box breaks ties by distance to the volume's origin.
+3. **Pipes glow.** The lighting origin only picks a model's lights (and its ambient). The 4 strongest then fall off from each
+   vertex's own place (common_vs_fxc.h VertexAttenInternal in source-sdk-2013), so a light beside a far away lightingorigin
+   adds nothing. ModelLighting.AddModelDirect does this. The v112 2x clamp is gone (Source passes it in a TEXCOORD, unclamped).
+   Switchable lights that start off no longer light models (kamino_lightning_light_b did, everywhere).
+Checks used: every one of 177 moving brush meshes and all animated door parts pick probes; every fixed prop its own volume.
+MapAmbientProbes keeps files it has read for the whole editor run; Stamp (content hash) makes a new bake load its own.
+Baking over a slow mount: bake to a local project folder that links to the real Assets, then copy maps/scripts/shaders.
+s&box shader sources (slang) are readable in sbox/.source2/gamesources/<hash>/shaders/sbox/ (lighting.slangh etc).
+
+## v118 (2026-12-22): brightness, outdoor doors, decal colour
+Compared the tester's GMod and s&box screenshots of the main entrance, pixel by pixel, with the map's data. Not yet confirmed in game.
+1. **Too dark / too saturated, two causes.**
+   - The map's `color_correction` isn't showing in the tester's GMod: the unlit sky texture is on screen with its exact file colours.
+     (It's the player setting mat_colorcorrection, or the file, a raw table named .vtf, not loading. Which one is unknown.)
+     v117 applied it. Now off unless `--color-correction` is given.
+   - LDR lightmaps: the engine stores them with a 2.2 gamma at half brightness (mathlib lineartolightmap), the shader's sampler
+     undoes that with the sRGB curve (EnableSRGBRead on SHADER_SAMPLER1 for HDR_TYPE_NONE), times LIGHT_MAP_SCALE 2^2.2. The two
+     curves differ in the dark: 0.022 becomes 0.037, 0.176 becomes 0.194. GmodLighting.AsDrawn does this per luxel, clamp included.
+     Predicted facade colour (21,44,57), GMod (22,45,59), v117 (7,35,61). Confirmed in game: much closer. HDR lightmaps and .vhv props don't have it.
+2. **armory_door / medbay_door too bright: the reflection, not the light.** $envmap is folded into the material as a constant glow.
+   Parts of animated props never got a cubemap (EnvGroup), so they used the average of all 285 cubemaps, on both sides: 55 of 255
+   on an outside face whose lighting alone gives 4. Now they take the cubemap nearest their lighting origin, and shiny parts are cut
+   by facing (ModelConverter.Sides, `_px`..`_nz` models under each bone) so each side reflects what the cubemap has on that side.
+   Other shiny props still use their cubemap's average for every side.
+   Tried and dropped: lighting an animated prop from its one lighting origin. It is what the engine does, but changed little here.
+3. **Decals: unchanged.** The first build that opened (v59, 2026-12-17 20:23) drew decals as meshes that got no light at all and came
+   out navy (6,27,74), like the unlit Kamino walls in the same screenshots. The VMT has no colour, the VTF is (241,240,241),
+   and lightmap x texture gives about (177,200,239) in GMod. A GMod screenshot of L1 is needed to settle it.
+   Settled 2026-12-22: a GMod screenshot shows white decals there too. Nothing to fix.
+
+## v119 (2026-12-22): model light, model reflections, the main door
+Measured in GMod screenshots of the main door, the flags with the pipes, and medbay_door. Not yet confirmed in s&box.
+1. **Leaf ambient was 255 times too weak** (black pipes, dull flags). vrad stores the cubes in 0..1, and the engine reads them with
+   ColorRGBExp32ToVector, which multiplies by 255 (mathlib/color_conversion.cpp). MapPorter read them like lightmaps, which
+   have a / 255. Everything lit as a model was missing it: props, doors, players. Check: light on the pipes in GMod is
+   red 0.022 on top, 0.0105 at the sides, blue about 0.05-0.08. The cube at their lighting origin says 0.024, 0.008-0.011, 0.057.
+   The flags' darkest and usual red (0.12, 0.2) match theirs too. The "static props' own lighting" check went from x0.92 to x0.76:
+   it compares the middle of a prop in open air with vertices that shade each other, so it can't tell which is right.
+2. **Reflections on models 4x too bright** (medbay_door, armory_door). VertexLitGeneric takes $envmaptint as a gamma colour
+   (SetEnvMapTintPixelShaderDynamicStateGammaToLinear), so 0.3 means 7%. LightmappedGeneric takes it as it is. $envmapcontrast and
+   $envmapsaturation are applied now, as in the pixel shaders.
+3. **Main door dark: the wrong file.** The GMod folder had an old loose copy of rb_big_door.vtf (average 0.055), the workshop addon has
+   the real one (0.21, also what vrad recorded in the map). GMod mounts addons in front of its own loose files, MapPorter did the
+   opposite. A file found in several places is noted in materials/mapporter_sources.txt with its hash, so converted files made
+   from the wrong copy are made again.
+Textures are written whole and then renamed, so a convert that is stopped can't leave half a texture that later ones reuse.

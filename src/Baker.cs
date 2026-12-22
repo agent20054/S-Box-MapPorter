@@ -1,0 +1,1949 @@
+using System.Text;
+using System.Globalization;
+using System.Numerics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace MapPorter;
+
+/// <summary>Converts a scanned BSP into a native s&box scene plus its materials and textures.</summary>
+static class Baker
+{
+	static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+	static string F( float v ) => (MathF.Abs( v ) < 1e-6f ? 0 : v).ToString( "0.######", Inv );
+	static string V3( Vector3 v ) => $"{F( v.X )},{F( v.Y )},{F( v.Z )}";
+	static string Q( Quaternion q ) => $"{F( q.X )},{F( q.Y )},{F( q.Z )},{F( q.W )}";
+
+	/// <summary>Source's AngleQuaternion (pitch, yaw, roll in degrees).</summary>
+	static Quaternion FromAngles( float pitch, float yaw, float roll )
+	{
+		float d = MathF.PI / 360f;
+		float sp = MathF.Sin( pitch * d ), cp = MathF.Cos( pitch * d ), sy = MathF.Sin( yaw * d ), cy = MathF.Cos( yaw * d ), sr = MathF.Sin( roll * d ), cr = MathF.Cos( roll * d );
+		return new Quaternion( sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy );
+	}
+
+	static Vector3 ParseVec( string? s )
+	{
+		if ( s is null ) return default;
+		var p = s.Split( ' ', StringSplitOptions.RemoveEmptyEntries ).Select( x => float.TryParse( x, Inv, out var f ) ? f : 0 ).ToArray();
+		return p.Length >= 3 ? new Vector3( p[0], p[1], p[2] ) : default;
+	}
+
+	/// <summary>A copied object tree with fresh ids, so it can live in another scene.</summary>
+	static JsonNode NewGuids( JsonNode n )
+	{
+		if ( n is JsonObject o )
+		{
+			if ( o.ContainsKey( "__guid" ) ) o["__guid"] = Guid.NewGuid().ToString();
+			foreach ( var kv in o.ToList() ) if ( kv.Value is JsonObject or JsonArray ) NewGuids( kv.Value! );
+		}
+		else if ( n is JsonArray a ) foreach ( var x in a ) if ( x is not null ) NewGuids( x );
+		return n;
+	}
+
+	static JsonObject GameObject( string name, Vector3 pos, Quaternion rot, string tags = "" ) => new()
+	{
+		["__guid"] = Guid.NewGuid().ToString(),
+		["Flags"] = 0,
+		["Name"] = name,
+		["Position"] = V3( pos ),
+		["Rotation"] = Q( rot ),
+		["Scale"] = "1,1,1",
+		["Tags"] = tags,
+		["Enabled"] = true,
+		["NetworkMode"] = 2,
+		["Components"] = new JsonArray(),
+		["Children"] = new JsonArray(),
+	};
+
+	static readonly float SkyNearSolid = float.TryParse( Environment.GetEnvironmentVariable( "MP_SKY_NEAR" ), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var nsv ) ? nsv : 32;
+
+	static JsonObject Component( string type, params (string Key, JsonNode? Value)[] props )
+	{
+		var c = new JsonObject { ["__type"] = type, ["__guid"] = Guid.NewGuid().ToString(), ["__enabled"] = true };
+		foreach ( var (k, v) in props ) if ( v is not null ) c[k] = v;
+		return c;
+	}
+
+	/// <summary>An image file as an embedded s&box texture (the form a sprite frame or line texture takes).</summary>
+	static JsonObject TextureJson( string png ) => new()
+	{
+		["$compiler"] = "texture", ["$source"] = "imagefile",
+		["data"] = new JsonObject { ["FilePath"] = png, ["MaxSize"] = 4096 }, ["compiled"] = null
+	};
+
+	/// <summary>A one-frame embedded sprite showing an image file.</summary>
+	static JsonObject SpriteJson( string png ) => new()
+	{
+		["$compiler"] = "embed", ["$source"] = null,
+		["data"] = new JsonObject
+		{
+			["Animations"] = new JsonArray( new JsonObject
+			{
+				["Name"] = "Default", ["FrameRate"] = 15, ["Origin"] = "0.5,0.5", ["LoopMode"] = "Loop",
+				["Frames"] = new JsonArray( new JsonObject { ["Texture"] = TextureJson( png ), ["BroadcastMessages"] = new JsonArray() } )
+			} ),
+			["__references"] = null
+		},
+		["compiled"] = null
+	};
+
+	static void AddComponent( JsonObject go, JsonObject comp ) => ((JsonArray)go["Components"]!).Add( (JsonNode)comp );
+	static void AddChild( JsonObject parent, JsonObject child ) => ((JsonArray)parent["Children"]!).Add( (JsonNode)child );
+
+	public sealed class Options
+	{
+		public bool FlipNormalGreen = true;
+		/// <summary>Light the world from the lightmaps baked into the .bsp (GMod's own lighting) instead of an s&box bake.</summary>
+		public bool GmodLighting = true;
+		/// <summary>Apply the map's color_correction entities, as GMod does with its Color Correction video setting on.</summary>
+		public bool ColorCorrection;
+		/// <summary>s&box's install folder, to find the lightmap layout the editor saved for this map.</summary>
+		public string? SboxDir;
+		/// <summary>The lightmap layout file the editor saved, when given directly.</summary>
+		public string? LightmapUvs;
+	}
+
+	// meshes that get GMod's baked lighting, collected while the world is built
+	static List<LightmapMesh>? lightmapMeshes;
+	static string assetsDir = "";
+
+	public static void Bake( ScanResult scan, string projectRoot, Action<string> w, Options opt )
+	{
+		var bsp = scan.Bsp;
+		var world = new BspWorld( bsp );
+		var assets = Path.Combine( projectRoot, "Assets" );
+		assetsDir = assets;
+		var mats = new MaterialConverter( scan, assets, w ) { FlipNormalGreen = opt.FlipNormalGreen };
+		// the map's env_cubemaps (vbsp packs them as materials/maps/<map>/c<x>_<y>_<z>.vtf): what shiny surfaces reflect,
+		// folded into those materials' colour. Brushes name theirs; a model reflects the one nearest it
+		var cubemaps = new List<(Vector3 Pos, Vector3 Avg, Vector3[]? Sides, int Area)>();
+		{
+			using var pak = bsp.Pak();
+			var envSum = Vector3.Zero; var envN = 0;
+			if ( pak is not null )
+				foreach ( var en in pak.Entries )
+				{
+					var nm = en.FullName.Replace( '\\', '/' ).ToLowerInvariant();
+					var cm = System.Text.RegularExpressions.Regex.Match( nm, @"^materials/maps/[^/]+/c(-?\d+)_(-?\d+)_(-?\d+)\.vtf$" );
+					if ( !cm.Success ) continue;
+					using var st = en.Open(); using var ms = new MemoryStream(); st.CopyTo( ms );
+					var cubeData = ms.ToArray();
+					if ( Vtf.CubeAverage( cubeData ) is not { } avg ) continue;
+					var pos = new Vector3( int.Parse( cm.Groups[1].Value ), int.Parse( cm.Groups[2].Value ), int.Parse( cm.Groups[3].Value ) );
+					cubemaps.Add( (pos, avg, Vtf.CubeSides( cubeData ), world.AreaAt( pos )) );
+					envSum += avg; envN++;
+				}
+			if ( envN > 0 ) { mats.EnvAverage = envSum / envN; w( $"  cubemaps: {envN}, average {mats.EnvAverage.X:0.###} {mats.EnvAverage.Y:0.###} {mats.EnvAverage.Z:0.###} (folded into shiny materials)" ); }
+		}
+		var models = new ModelConverter( scan, assets, mats, w );
+		var envGroups = new Dictionary<string, Dictionary<string, List<(string From, string To)>>>( StringComparer.Ordinal );
+		var envMats = new Dictionary<string, List<(string Vmat, string Source)>>( StringComparer.Ordinal );
+		// the material group of a model's copy whose shiny materials reflect the env_cubemap nearest `at`, as the engine
+		// picks one per model; null when the model has no env_cubemap material
+		// a model's lighting origin: its illumination position in the world
+		Vector3 IllumAt( string mdl, Vector3 o, Quaternion r, float sc ) => models.Bounds( mdl ) is { } b ? o + Vector3.Transform( b.Illum * sc, r ) : o;
+		// `facing`: for a piece of a model that faces one way, what is reflected there (the cubemap seen from that side)
+		string? EnvGroup( string vmdl, Vector3 at, Vector3? facing = null )
+		{
+			if ( cubemaps.Count == 0 ) return null;
+			if ( !envMats.TryGetValue( vmdl, out var mm ) )
+				envMats[vmdl] = mm = models.ModelMaterials( vmdl ).Where( m => mats.UsesEnvCubemap( m.Source ) ).ToList();
+			if ( mm.Count == 0 ) return null;
+			// the nearest one the model can see (not one behind a wall); its lighting origin may sit inside the wall it's
+			// mounted on, so start from open space next to it
+			at = world.OpenNear( at );
+			var order = Enumerable.Range( 0, cubemaps.Count ).OrderBy( i => Vector3.DistanceSquared( cubemaps[i].Pos, at ) ).Take( 24 ).ToList();
+			var best = order[0];
+			foreach ( var i in order )
+				if ( world.TraceSolid( at, cubemaps[i].Pos ) >= 1 ) { best = i; break; }
+			var env = facing is { } fd && cubemaps[best].Sides is { } sides ? Reflected( sides, fd ) : cubemaps[best].Avg;
+			var q = MaterialConverter.QuantizeEnv( env );
+			var key = MaterialConverter.EnvKey( q );
+			var name = "cm_" + key;
+			if ( !envGroups.TryGetValue( vmdl, out var g ) ) envGroups[vmdl] = g = new( StringComparer.Ordinal );
+			if ( Environment.GetEnvironmentVariable( "MP_LIGHTORIGIN" ) is not null && facing is not null ) w( $"    {Path.GetFileName( vmdl )} at {at} facing {facing} reflects the cubemap at {cubemaps[best].Pos}: {key}" );
+			if ( !g.ContainsKey( name ) ) g[name] = mm.Select( m => (m.Vmat, mats.GetWithEnv( m.Source, q, key )) ).ToList();
+			return name;
+		}
+		// what a flat surface facing n shows of a cubemap, seen from all around: the side in front fills 55% of its view, the
+		// four around it 11% each
+		static Vector3 Reflected( Vector3[] sides, Vector3 n )
+		{
+			var sum = Vector3.Zero;
+			for ( var ax = 0; ax < 3; ax++ )
+			{
+				var front = ax * 2 + (n[ax] >= 0 ? 0 : 1);
+				var seen = sides[front] * 0.5544f;
+				for ( var s = 0; s < 6; s++ ) if ( s / 2 != ax ) seen += sides[s] * 0.1114f;
+				sum += seen * (n[ax] * n[ax]);
+			}
+			return sum / MathF.Max( 1e-6f, n.LengthSquared() );
+		}
+		var sounds = new SoundConverter( scan, assets, w ) { MapName = scan.Bsp.Name };
+		var propCount = 0;
+		var ents = bsp.Entities();
+		var roots = new JsonArray();
+		WriteRuntimeCode( projectRoot, w );
+		var gmLight = opt.GmodLighting ? new GmodLighting( bsp, world ) : null;
+		// where s&box looks up the light of each moving object (its box's centre), kept clear of the props' own light volumes
+		var moverCentres = new List<Vector3>();
+		// room thresholds: doors, lifts and areaportals, where a fine probe volume goes
+		var thresholdBoxes = new List<(Vector3 Mins, Vector3 Maxs, string Class)>();
+		lightmapMeshes = gmLight is { HasData: true } ? [] : null;
+
+		// ---- 3D skybox: everything in the sky_camera's area is drawn scaled up around the map
+		var skyCam = ents.FirstOrDefault( e => e.TryGetValue( "classname", out var c ) && c.Count > 0 && c[0] == "sky_camera" );
+		var skyArea = -1; var skyScale = 16f; var camOrigin = Vector3.Zero;
+		if ( skyCam is not null )
+		{
+			camOrigin = ParseVec( skyCam.TryGetValue( "origin", out var o ) ? o[0] : null );
+			if ( skyCam.TryGetValue( "scale", out var sc ) && float.TryParse( sc[0], Inv, out var scv ) && scv > 0 ) skyScale = scv;
+			skyArea = world.AreaAt( camOrigin );
+		}
+		var skyBrushes = skyArea > 0 ? world.AreaBrushes( skyArea ) : [];
+		var sky3d = GameObject( "3D Skybox", -camOrigin * skyScale, Quaternion.Identity, "skybox" );
+		sky3d["Scale"] = $"{F( skyScale )},{F( skyScale )},{F( skyScale )}";
+		bool InSky( Vector3 p ) => skyArea > 0 && world.AreaAt( p ) == skyArea;
+		// Source draws the 3D skybox behind the whole world, so skybox geometry that lands inside the playable map once
+		// scaled up (a miniature of the map itself, seen only from afar) never shows there. s&box draws it in the world,
+		// where it would cover doorways and fight with the real walls: leave out what faces into the map's open space.
+		var skyHiddenCount = 0;
+		// GMod draws the 3D skybox behind everything, seen only through sky faces. Scaled up into the world, a skybox piece
+		// that lands in open map space (not outside the map, not in the skybox's own room) is left out: there it would
+		// cover or fight with the real map (the skybox holds a miniature copy of the base).
+		var skyStats = new int[4];
+		bool SkyPointHidden( Vector3 wp )
+		{
+			var a = world.AreaAt( wp );
+			if ( a < 0 || a == skyArea ) { skyStats[0]++; return false; }
+			skyStats[1]++;
+			return true;
+		}
+		// the skybox is its own scene drawn behind the world (s&box's Skybox3D, like Source's skybox pass): nothing is cut
+		bool SkyHidden( Vector3 skyPoint, Vector3 normal ) => false;
+
+		// the parts of a skybox model that land inside the playable map once scaled up are cut away, as its surfaces are:
+		// GMod draws the skybox behind everything, so they never show inside a room, but s&box draws them in the world.
+		// Returns the model to use: a cut copy, the original (nothing to cut), or "" when nothing is left.
+		var skyCut = 0; var skyCutTris = 0;
+		string SkyModel( string vmdl, Vector3 o, Quaternion r, float sc, string mdl, int skin ) => vmdl;
+
+		// Source draws a model only where its own spot is potentially visible (the PVS vvis computed): a huge model such as a
+		// sky dome that passes through a closed room never shows there in GMod. Its parts in clusters its spot can't
+		// see are cut away. Cheap test first: a grid of points through the model's bounds.
+		var pvsCut = 0; var pvsCutTris = 0;
+		// Source hides an entity from players whose area its own areas don't connect to (MapVisibility at run time): no cutting
+		string PvsModel( string vmdl, Vector3 o, Quaternion r, float sc, string mdl, int skin ) => vmdl;
+
+
+		// ---- world geometry: one object per brush, grouped
+		var worldGo = GameObject( "World", Vector3.Zero, Quaternion.Identity );
+		var worldBrushes = world.ModelBrushes( 0 );
+		var brushCount = 0;
+		var dispSides = world.DispInfos.Select( d =>
+		{
+			var f = world.Faces[d.MapFace];
+			var pts = world.FaceVertices( d.MapFace );
+			var min = pts.Aggregate( Vector3.Min ) - new Vector3( 1 ); var max = pts.Aggregate( Vector3.Max ) + new Vector3( 1 );
+			return (Plane: f.Plane, Box: new Box( min, max ));
+		} ).ToList();
+		foreach ( var bi in worldBrushes )
+		{
+			var b = world.Brushes[bi];
+			if ( (b.Contents & BspWorld.CONTENTS_AREAPORTAL) != 0 ) continue;
+			var polys = BrushGeometry.Brush( world, bi, s => !MaterialConverter.IsSkippedFace( world.MaterialOf( world.BrushSides[s].TexInfo ) ) );
+			// the brush side a displacement was made from is replaced by the displacement mesh
+			polys.RemoveAll( p => p.PlaneIndex >= 0 && dispSides.Any( d => SamePlane( world.Planes[d.Plane], world.Planes[p.PlaneIndex] ) && d.Box.Contains( p.Center ) ) );
+			if ( polys.Count == 0 ) continue;
+			var inSky = skyBrushes.Contains( bi );
+			if ( inSky || (b.Contents & BspWorld.CONTENTS_WATER) != 0 ) continue; // no collision needed: water and the 3D skybox
+			// brushes overlap where the mapper let them; the game draws the compiled faces below, so brushes are only collision
+			// solid brushes also cast the shadows, as they block light in GMod's lighting compile; glass and grates don't
+			var opaque = (b.Contents & BspWorld.CONTENTS_SOLID) != 0 && (b.Contents & (BspWorld.CONTENTS_WINDOW | BspWorld.CONTENTS_GRATE)) == 0
+				&& polys.All( p =>
+				{
+					var vm = mats.Get( p.Material );
+					// sky shells and invisible tool brushes don't block light; nodraw and black sides do
+					if ( vm.StartsWith( "materials/tools/" ) ) return vm is "materials/tools/toolsnodraw.vmat" or "materials/tools/toolsblack.vmat" or "materials/tools/toolsblocklight.vmat";
+					return !mats.IsSeeThrough( vm );
+				} );
+			var go = BrushObject( $"brush_{bi}", polys, mats, false, collisionOnly: true, castShadows: opaque && lightmapMeshes is null );
+			if ( go is null ) continue;
+			AddChild( worldGo, go );
+			brushCount++;
+		}
+		roots.Add( (JsonNode)worldGo );
+
+		// ---- what the game draws of the world: the compiled faces, already cut where brushes overlap
+		var drawGo = GameObject( "World Faces", Vector3.Zero, Quaternion.Identity );
+		const float Chunk = 1024;
+		var chunks = new Dictionary<(bool Sky, int X, int Y, int Z), List<Poly>>();
+		var wm = world.Models[0];
+		// what the bake has to light: the playable world, never the 3D skybox (16x scaled, it would stretch the probe grid over the whole skybox)
+		var playMin = new Vector3( float.MaxValue ); var playMax = new Vector3( float.MinValue );
+		void Grow( IEnumerable<Vector3> pts ) { foreach ( var q in pts ) { playMin = Vector3.Min( playMin, q ); playMax = Vector3.Max( playMax, q ); } }
+		static Vector3 Newell( List<Vector3> pts )
+		{
+			var n = Vector3.Zero;
+			for ( var i = 0; i < pts.Count; i++ ) { var a = pts[i]; var b = pts[(i + 1) % pts.Count]; n += new Vector3( (a.Y - b.Y) * (a.Z + b.Z), (a.Z - b.Z) * (a.X + b.X), (a.X - b.X) * (a.Y + b.Y) ); }
+			return n;
+		}
+		// wind faces the same way the brush builder winds its polygons
+		var brushWinding = 1f;
+		foreach ( var bi in worldBrushes )
+		{
+			var bp = BrushGeometry.Brush( world, bi, _ => true ).FirstOrDefault( q => q.PlaneIndex >= 0 && q.Points.Count >= 3 );
+			if ( bp is null ) continue;
+			brushWinding = MathF.Sign( Vector3.Dot( Newell( bp.Points ), world.Planes[bp.PlaneIndex].Normal ) );
+			break;
+		}
+		for ( var fi = wm.FirstFace; fi < wm.FirstFace + wm.NumFaces && fi < world.Faces.Length; fi++ )
+		{
+			var face = world.Faces[fi];
+			if ( face.DispInfo >= 0 ) continue;
+			if ( MaterialConverter.IsSkippedFace( world.MaterialOf( face.TexInfo ) ) ) continue;
+			var pts = world.FaceVertices( fi );
+			if ( pts.Count < 3 ) continue;
+			// the face's plane already points out of its front ("side" only records that it is the flipped plane of a pair)
+			var faceNormal = world.Planes[face.Plane].Normal;
+			if ( MathF.Sign( Vector3.Dot( Newell( pts ), faceNormal ) ) != brushWinding ) pts.Reverse();
+			var poly = BrushGeometry.MakePoly( world, face.TexInfo, pts );
+			poly.PlaneIndex = face.Plane;
+			poly.LightFace = fi;
+			if ( Invisible( mats.Get( poly.Material ) ) ) continue;
+			var c = poly.Center;
+			var sky = InSky( c + world.Planes[face.Plane].Normal * 2 ) || InSky( c - world.Planes[face.Plane].Normal * 2 );
+			if ( sky && SkyHidden( c, world.Planes[face.Plane].Normal ) ) continue;
+			var key = (sky, (int)MathF.Floor( c.X / Chunk ), (int)MathF.Floor( c.Y / Chunk ), (int)MathF.Floor( c.Z / Chunk ));
+			if ( !sky ) Grow( poly.Points );
+			if ( !chunks.TryGetValue( key, out var list ) ) chunks[key] = list = [];
+			list.Add( poly );
+		}
+		foreach ( var (key, list) in chunks )
+		{
+			var mb = new MeshBuilder { Separate = true, Triangulate = lightmapMeshes is not null && !key.Sky };
+			foreach ( var p in list ) mb.Add( p );
+			if ( mb.IsEmpty ) continue;
+			var center = mb.Center();
+			center = new Vector3( MathF.Round( center.X ), MathF.Round( center.Y ), MathF.Round( center.Z ) );
+			var go = GameObject( $"faces_{key.X}_{key.Y}_{key.Z}", center, Quaternion.Identity );
+			var faceComp = MeshComp( mb.ToJson( center, mats.Get ), "None", "On", true );
+			AddComponent( go, faceComp );
+			// the 3D skybox is drawn 16x up: in the shared lightmap it would take most of the space, so it keeps realtime light
+			if ( !key.Sky ) lightmapMeshes?.Add( new LightmapMesh( faceComp, 1, mb.LightTriangles( center ) ) );
+			AddChild( key.Sky ? sky3d : drawGo, go );
+		}
+		roots.Add( (JsonNode)drawGo );
+
+		// ---- displacements
+		var dispGo = GameObject( "Displacements", Vector3.Zero, Quaternion.Identity );
+		for ( var di = 0; di < world.DispInfos.Length; di++ )
+		{
+			var polys = BrushGeometry.Displacement( world, di );
+			if ( polys.Count == 0 ) continue;
+			var dc = polys.Aggregate( Vector3.Zero, ( a, p ) => a + p.Center ) / polys.Count;
+			var inSky = InSky( dc + world.Planes[world.Faces[world.DispInfos[di].MapFace].Plane].Normal * 4 );
+			if ( inSky && SkyHidden( dc, world.Planes[world.Faces[world.DispInfos[di].MapFace].Plane].Normal ) ) continue;
+			if ( !inSky ) foreach ( var dp in polys ) Grow( dp.Points );
+			var go = BrushObject( $"displacement_{di}", polys, mats, inSky, lightmapScale: inSky ? 0 : 1 );
+			if ( go is not null ) AddChild( inSky ? sky3d : dispGo, go );
+		}
+		roots.Add( (JsonNode)dispGo );
+
+		// ---- entities
+		var entGo = GameObject( "Entities", Vector3.Zero, Quaternion.Identity );
+		var parented = new List<(JsonObject Go, string Parent, Vector3 Origin)>();
+		var named = new Dictionary<string, (JsonObject Go, Vector3 Origin)>( StringComparer.OrdinalIgnoreCase );
+		var behaviours = 0; var fogDone = false; var soundscapes = 0; var sprites = 0; var beams = 0;
+		// moving props: GMod lights each by the leaf ambient at its illumination origin
+		// props lit by the engine at run time. Vmdl: what s&box draws; Moves: it doesn't stay where it stands
+		var dynProps = new List<(Vector3 Origin, Quaternion Rot, string Model, float Scale, Vector3? LightAt, string? Vmdl, bool Moves)>();
+		// Source lights a model at its "lightingorigin" entity when it names one (e.g. an info_lighting), not where it stands
+		var originOfName = new Dictionary<string, Vector3>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var e0 in ents )
+			if ( e0.TryGetValue( "targetname", out var lon ) && lon.Count > 0 && lon[0].Length > 0 && e0.TryGetValue( "origin", out var loo ) && loo.Count > 0 )
+				originOfName.TryAdd( lon[0], ParseVec( loo[0] ) );
+		// func_areaportalwindow: its target brush stands in for what's behind the window, and is only drawn from far away
+		var fadeWindows = new Dictionary<string, (float Start, float End, float Limit)>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var e0 in ents )
+			if ( e0.TryGetValue( "classname", out var fc ) && fc.Count > 0 && fc[0] == "func_areaportalwindow" && e0.TryGetValue( "target", out var ft ) && ft.Count > 0 )
+				fadeWindows[ft[0]] = (e0.TryGetValue( "FadeStartDist", out var fs0 ) && float.TryParse( fs0[0], Inv, out var fsv ) ? fsv : 128,
+					e0.TryGetValue( "FadeDist", out var fd0 ) && float.TryParse( fd0[0], Inv, out var fdv ) ? fdv : 512,
+					e0.TryGetValue( "TranslucencyLimit", out var tl0 ) && float.TryParse( tl0[0], Inv, out var tlv ) ? tlv : 0);
+		// the fog a player starts with: the master env_fog_controller (spawnflags 1), else the first one. Others are
+		// switched to by map logic (SetFogController), e.g. a dark fog for one room.
+		var fogControllers = ents.Where( e => e.TryGetValue( "classname", out var c ) && c.Count > 0 && c[0] == "env_fog_controller" ).ToList();
+		var defaultFog = fogControllers.FirstOrDefault( e => e.TryGetValue( "spawnflags", out var f ) && int.TryParse( f[0], out var fl ) && (fl & 1) != 0 ) ?? fogControllers.FirstOrDefault();
+		// entities parented (parentname) to something that moves ride along with it, so they can't be static or lightmapped
+		var movingNames = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		var parentOf = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var e0 in ents )
+		{
+			string? K0( string key ) => e0.TryGetValue( key, out var v ) && v.Count > 0 ? v[0] : null;
+			if ( K0( "targetname" ) is not { Length: > 0 } t0 ) continue;
+			if ( (K0( "classname" ) ?? "").ToLowerInvariant() is "func_door" or "func_movelinear" or "func_door_rotating" or "func_tanktrain" or "func_tracktrain" or "func_rotating" ) movingNames.Add( t0 );
+			if ( K0( "parentname" ) is { Length: > 0 } p0 ) parentOf[t0] = p0;
+		}
+		bool Rides( string? parent )
+		{
+			for ( var n = 0; parent is { Length: > 0 } && n < 16; n++ )
+			{
+				if ( movingNames.Contains( parent ) ) return true;
+				parent = parentOf.TryGetValue( parent, out var up ) ? up : null;
+			}
+			return false;
+		}
+		var colorCorrections = 0;
+		var decalsGo = GameObject( "Decals", Vector3.Zero, Quaternion.Identity );
+		var decalCount = 0;
+		var skipped = new SortedDictionary<string, int>();
+		var spawnClasses = new HashSet<string> { "info_player_start", "info_player_deathmatch", "info_player_combine", "info_player_rebel", "info_player_counterterrorist", "info_player_terrorist", "info_player_teamspawn" };
+		string? skyName = null;
+		// props that outputs animate (SetAnimation...), and the sequence names they ask for
+		var animTargets = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		var animNames = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var e0 in ents )
+			foreach ( var (k0, vals) in e0 )
+			{
+				if ( k0.Equals( "DefaultAnim", StringComparison.OrdinalIgnoreCase ) ) { foreach ( var dv in vals ) if ( dv.Length > 0 ) animNames.Add( dv ); continue; }
+				if ( !k0.StartsWith( "On", StringComparison.OrdinalIgnoreCase ) ) continue;
+				foreach ( var val in vals )
+				{
+					var parts = val.Split( val.Contains( '\u001b' ) ? '\u001b' : ',' );
+					if ( parts.Length < 3 ) continue;
+					var inp = parts[1].Trim();
+					if ( !inp.Equals( "SetAnimation", StringComparison.OrdinalIgnoreCase ) && !inp.Equals( "SetDefaultAnimation", StringComparison.OrdinalIgnoreCase ) && !inp.Equals( "SetAnimationNoReset", StringComparison.OrdinalIgnoreCase ) ) continue;
+					animTargets.Add( parts[0].Trim() );
+					if ( parts[2].Trim().Length > 0 ) animNames.Add( parts[2].Trim() );
+				}
+			}
+		foreach ( var e in ents )
+		{
+			string? K( string key ) => e.TryGetValue( key, out var v ) && v.Count > 0 ? v[0] : null;
+			var cls = (K( "classname" ) ?? "").ToLowerInvariant();
+			var origin = ParseVec( K( "origin" ) );
+			var ang = ParseVec( K( "angles" ) );
+			var name = K( "targetname" ) is { Length: > 0 } tn ? $"{cls} ({tn})" : cls;
+
+			if ( cls == "worldspawn" ) { skyName = K( "skyname" ); continue; }
+			if ( spawnClasses.Contains( cls ) )
+			{
+				var go = GameObject( name, origin, FromAngles( 0, ang.Y, 0 ) );
+				AddComponent( go, Component( "Sandbox.SpawnPoint" ) );
+				AddChild( entGo, go );
+				continue;
+			}
+			if ( cls is "light" or "light_spot" or "light_environment" or "light_dynamic" ) continue; // from the compiled light list below
+			if ( cls == "infodecal" && K( "texture" ) is { Length: > 0 } decalTex )
+			{
+				var dgo = Decal( world, scan, mats, decalTex, origin, !InSky( origin ) );
+				if ( dgo is null ) { skipped["infodecal (no surface found)"] = skipped.GetValueOrDefault( "infodecal (no surface found)" ) + 1; continue; }
+				AddChild( InSky( origin ) ? sky3d : decalsGo, dgo );
+				decalCount++;
+				continue;
+			}
+			if ( cls is "logic_relay" or "logic_auto" )
+			{
+				float LN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+				var go = GameObject( name, origin, Quaternion.Identity );
+				AddComponent( go, Component( "MapLogic",
+					("TargetName", K( "targetname" ) ?? ""),
+					("AutoFire", cls == "logic_auto"),
+					("OnTrigger", Outputs( e, cls == "logic_auto" ? "OnMapSpawn" : "OnTrigger" )),
+					("Disabled", LN( "StartDisabled", 0 ) != 0),
+					("OnlyOnce", cls == "logic_auto" || ((int)LN( "spawnflags", 0 ) & 1) != 0) ) );
+				AddChild( entGo, go );
+				behaviours++;
+				continue;
+			}
+			{
+				float PN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+				var pflags = (int)PN( "spawnflags", 0 );
+				JsonObject? comp = null;
+				switch ( cls )
+				{
+					// named points other entities move things to
+					case "info_teleport_destination" or "info_target" or "info_landmark" or "path_corner":
+						if ( K( "targetname" ) is not { Length: > 0 } ) break;
+						comp = Component( "MapEntity", ("TargetName", K( "targetname" ) ?? "") );
+						break;
+					case "path_track":
+						comp = Component( "MapPathTrack", ("TargetName", K( "targetname" ) ?? ""), ("Next", K( "target" ) ?? ""), ("AltPath", K( "altpath" ) ?? ""),
+							("Speed", PN( "speed", 0 )), ("Disabled", (pflags & 1) != 0), ("FireOnce", (pflags & 2) != 0), ("Teleport", (pflags & 16) != 0),
+							("OnPass", Outputs( e, "OnPass" )), ("OnTeleport", Outputs( e, "OnTeleport" )) );
+						break;
+					case "logic_measure_movement":
+						comp = Component( "MapMeasureMovement", ("TargetName", K( "targetname" ) ?? ""),
+							("MeasureTarget", K( "MeasureTarget" ) ?? ""), ("MeasureReference", K( "MeasureReference" ) ?? ""),
+							("Target", K( "Target" ) ?? ""), ("TargetReference", K( "TargetReference" ) ?? ""),
+							("TargetScale", PN( "TargetScale", 1 )), ("MeasureType", (int)PN( "MeasureType", 0 )) );
+						break;
+					case "point_teleport":
+						comp = Component( "MapPointTeleport", ("TargetName", K( "targetname" ) ?? ""), ("Target", K( "target" ) ?? "") );
+						break;
+					case "logic_timer":
+						comp = Component( "MapTimer", ("TargetName", K( "targetname" ) ?? ""),
+							("RefireTime", PN( "RefireTime", 1 )), ("UseRandomTime", PN( "UseRandomTime", 0 ) != 0),
+							("LowerRandomBound", PN( "LowerRandomBound", 1 )), ("UpperRandomBound", PN( "UpperRandomBound", 5 )),
+							("Disabled", PN( "StartDisabled", 0 ) != 0), ("OnTimer", Outputs( e, "OnTimer" )) );
+						break;
+					case "math_counter":
+						comp = Component( "MapCounter", ("TargetName", K( "targetname" ) ?? ""),
+							("Value", PN( "startvalue", 0 )), ("Min", PN( "min", 0 )), ("Max", PN( "max", 0 )),
+							("Disabled", PN( "StartDisabled", 0 ) != 0),
+							("OnHitMax", Outputs( e, "OnHitMax" )), ("OnHitMin", Outputs( e, "OnHitMin" )) );
+						break;
+					case "point_template":
+					{
+						var tl = new List<string>();
+						for ( var ti = 1; ti <= 16; ti++ ) if ( K( $"Template{ti:00}" ) is { Length: > 0 } tpl ) tl.Add( tpl );
+						comp = Component( "MapTemplate", ("TargetName", K( "targetname" ) ?? ""), ("Templates", string.Join( ",", tl )),
+							("KeepTemplates", (pflags & 1) != 0), ("OnEntitySpawned", Outputs( e, "OnEntitySpawned" )) );
+						break;
+					}
+					case "ambient_generic":
+						comp = Component( "MapSound", ("TargetName", K( "targetname" ) ?? ""), ("Sound", sounds.Get( K( "message" ) ) ?? ""),
+							("Radius", PN( "radius", 1250 )), ("Volume", Math.Clamp( PN( "health", 10 ) / 10f, 0, 1 )),
+							("Everywhere", (pflags & 1) != 0), ("StartSilent", (pflags & 16) != 0), ("Once", (pflags & 32) != 0) );
+						break;
+					case "color_correction":
+						// a player's video setting (mat_colorcorrection) in Source, and not showing in the GMod these maps are compared with
+						if ( !opt.ColorCorrection ) w( $"  color_correction {K( "filename" )} left out (--color-correction applies it)" );
+						else if ( ColorTable( scan, bsp.Name, K( "filename" ), assets ) is { } ccTable )
+							comp = Component( "MapColorCorrection", ("TargetName", K( "targetname" ) ?? ""), ("TablePath", ccTable),
+								("MinFalloff", PN( "minfalloff", -1 )), ("MaxFalloff", PN( "maxfalloff", -1 )), ("MaxWeight", Math.Clamp( PN( "maxweight", 1 ), 0, 1 )),
+								("FadeIn", PN( "fadeinduration", 0 )), ("FadeOut", PN( "fadeoutduration", 0 )), ("StartDisabled", PN( "StartDisabled", 0 ) != 0) );
+						else w( $"  color_correction: no lookup table at {K( "filename" )}" );
+						if ( comp is not null ) colorCorrections++;
+						break;
+					case "env_fade":
+					{
+						var fc = ParseVec( K( "rendercolor" ) ?? "0 0 0" ) / 255f;
+						comp = Component( "MapFade", ("TargetName", K( "targetname" ) ?? ""),
+							("FadeColor", $"{F( fc.X )},{F( fc.Y )},{F( fc.Z )},{F( Math.Clamp( PN( "renderamt", 255 ) / 255f, 0, 1 ) )}"),
+							("Duration", PN( "duration", 2 )), ("HoldTime", PN( "holdtime", 0 )),
+							("FadeFrom", (pflags & 1) != 0), ("StayOut", (pflags & 8) != 0) );
+						break;
+					}
+					case "logic_case":
+					{
+						var cases = new List<string>(); var outs = new List<string>();
+						for ( var ci = 1; ci <= 16; ci++ )
+						{
+							cases.Add( K( $"Case{ci:00}" ) ?? "" );
+							outs.Add( Outputs( e, $"OnCase{ci:00}" ) );
+						}
+						comp = Component( "MapCase", ("TargetName", K( "targetname" ) ?? ""),
+							("Cases", string.Join( "\u001f", cases )), ("CaseOutputs", string.Join( "\u001e", outs )),
+							("OnDefault", Outputs( e, "OnDefault" )) );
+						break;
+					}
+				}
+				if ( comp is not null )
+				{
+					var go = GameObject( name, origin, FromAngles( ang.X, ang.Y, ang.Z ) );
+					AddComponent( go, comp );
+					AddChild( entGo, go );
+					behaviours++;
+					continue;
+				}
+			}
+			if ( cls is "env_soundscape" or "env_soundscape_proxy" or "env_soundscape_triggerable" )
+			{
+				// the ambient sound of an area: s&box's soundscape trigger, the newest one entered keeps playing like Source's
+				var scapeName = K( "soundscape" );
+				if ( cls == "env_soundscape_proxy" && K( "MainSoundscapeName" ) is { Length: > 0 } main )
+					scapeName = ents.FirstOrDefault( x => x.TryGetValue( "targetname", out var t ) && t.Count > 0 && t[0].Equals( main, StringComparison.OrdinalIgnoreCase )
+						&& x.TryGetValue( "soundscape", out var ss ) && ss.Count > 0 ) is { } me ? me["soundscape"][0] : null;
+				var scape = sounds.Soundscape( scapeName );
+				if ( scape.Length > 0 )
+				{
+					var radius = float.TryParse( K( "radius" ), Inv, out var sr ) ? sr : 128;
+					var sgo = GameObject( name, origin, Quaternion.Identity );
+					AddComponent( sgo, Component( "Sandbox.SoundscapeTrigger", ("Type", radius < 0 ? "Point" : "Sphere"), ("Radius", radius < 0 ? 100000 : radius),
+						("Soundscape", new JsonObject { ["Path"] = scape }), ("StayActiveOnExit", true), ("Volume", 1) ) );
+					AddChild( entGo, sgo );
+					soundscapes++;
+				}
+				continue;
+			}
+			if ( cls is "env_sprite" or "env_glow" or "point_spotlight" or "env_laser" )
+			{
+				// Source's glow sprites and beams: s&box's sprite and line renderers with the same texture, colour and size
+				float SN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+				var sflags = (int)SN( "spawnflags", 0 );
+				var rmode = (int)SN( "rendermode", cls == "point_spotlight" ? 0 : 9 );
+				var col = ParseVec( K( "rendercolor" ) ?? "255 255 255" ) / 255f;
+				var amt = Math.Clamp( SN( "renderamt", 255 ) / 255f, 0, 1 );
+				var hdr = SN( "HDRColorScale", 1 );
+				var tname = K( "targetname" ) ?? "";
+				// a sprite with no name is always on; a named one only with "Start on" (spawnflag 1). Spotlights and lasers: flag 1.
+				var startOn = cls is "env_sprite" or "env_glow" ? tname.Length == 0 || (sflags & 1) != 0 : (sflags & 1) != 0;
+				var rgo = GameObject( name, origin, FromAngles( ang.X, ang.Y, ang.Z ) );
+				var made = false;
+				if ( cls is "env_sprite" or "env_glow" )
+				{
+					var additive = rmode is 3 or 5 or 9;
+					if ( mats.SpriteTexture( K( "model" ), additive ) is { } tex )
+					{
+						var scale = SN( "scale", 1 );
+						if ( scale <= 0 ) scale = 1;
+						var size = tex.W * scale;
+						var c = additive ? col * amt * hdr : col * hdr;
+						AddComponent( rgo, Component( "Sandbox.SpriteRenderer", ("Sprite", SpriteJson( tex.Png )), ("Size", $"{F( size )},{F( size )}"),
+							("Color", $"{F( c.X )},{F( c.Y )},{F( c.Z )},{F( additive ? 1 : amt )}"), ("Additive", additive), ("Billboard", "Always"),
+							("Lighting", false), ("Shadows", false), ("Opaque", false), ("FogStrength", 1) ) );
+						made = true; sprites++;
+					}
+				}
+				else
+				{
+					// the beam: point_spotlight's glow_test02 beam runs until it hits something (up to twice its length) and fades
+					// out over its length; env_laser's beam runs to its LaserTarget entity
+					var start = origin; Vector3 end; float w0, w1, bright; string? beamTex;
+					if ( cls == "point_spotlight" )
+					{
+						var maxLen = SN( "spotlightlength", 500 ); if ( maxLen <= 0 ) maxLen = 500;
+						var goal = SN( "spotlightwidth", 50 );
+						var dir = AngleForward( ang );
+						var len = world.TraceSolid( origin, origin + dir * 2 * maxLen ) * 2 * maxLen;
+						end = origin + dir * MathF.Min( len, maxLen );
+						w0 = goal; w1 = Math.Clamp( goal * MathF.Min( len, maxLen ) / maxLen, 0, 102.4f );
+						bright = 64 / 255f; beamTex = "sprites/glow_test02.vmt";
+					}
+					else
+					{
+						var tgt = K( "LaserTarget" );
+						var te = ents.FirstOrDefault( x => x.TryGetValue( "targetname", out var t ) && t.Count > 0 && t[0].Equals( tgt, StringComparison.OrdinalIgnoreCase ) );
+						end = te is not null && te.TryGetValue( "origin", out var to ) ? ParseVec( to[0] ) : origin + AngleForward( ang ) * 512;
+						w0 = w1 = SN( "width", 2 ); bright = amt; beamTex = K( "texture" ) ?? "sprites/laserbeam.vmt";
+					}
+					var tex = mats.SpriteTexture( beamTex, true );
+					var c0 = col * bright * hdr;
+					var c1 = cls == "point_spotlight" ? Vector3.Zero : c0;
+					var wmax = MathF.Max( MathF.Max( w0, w1 ), 0.01f );
+					var lr = Component( "Sandbox.LineRenderer", ("UseVectorPoints", true),
+						("VectorPoints", new JsonArray( (JsonNode)$"{F( start.X )},{F( start.Y )},{F( start.Z )}", (JsonNode)$"{F( end.X )},{F( end.Y )},{F( end.Z )}" )),
+						("Face", "Camera"), ("Additive", true), ("Opaque", false), ("Lighting", false), ("CastShadows", false), ("FogStrength", 1),
+						("StartCap", "None"), ("EndCap", "None"), ("SplineInterpolation", 1), ("DepthFeather", 8),
+						("Color", new JsonObject { ["blend"] = "Linear", ["color"] = new JsonArray(
+							new JsonObject { ["t"] = 0, ["c"] = $"{F( c0.X )},{F( c0.Y )},{F( c0.Z )},1" },
+							new JsonObject { ["t"] = 1, ["c"] = $"{F( c1.X )},{F( c1.Y )},{F( c1.Z )},1" } ), ["alpha"] = new JsonArray() }),
+						("Width", new JsonObject { ["rangey"] = $"0,{F( wmax )}", ["frames"] = new JsonArray(
+							new JsonObject { ["x"] = 0, ["y"] = w0 / wmax, ["in"] = 0, ["out"] = 0, ["mode"] = "Mirrored" },
+							new JsonObject { ["x"] = 1, ["y"] = w1 / wmax, ["in"] = 0, ["out"] = 0, ["mode"] = "Mirrored" } ) }),
+						("Texturing", new JsonObject { ["Texture"] = tex is { } bt ? TextureJson( bt.Png ) : null, ["Material"] = null, ["WorldSpace"] = false,
+							["UnitsPerTexture"] = 10, ["Scale"] = 1, ["Offset"] = 0, ["Scroll"] = 0, ["FilterMode"] = "Bilinear", ["TextureAddressMode"] = "Clamp", ["Clamp"] = true }) );
+					// (the line renderer's points are world positions, as it reads its GameObject points)
+					AddComponent( rgo, lr );
+					made = true; beams++;
+				}
+				if ( made )
+				{
+					if ( tname.Length > 0 || !startOn )
+						AddComponent( rgo, Component( "MapRenderToggle", ("TargetName", tname), ("StartOn", startOn) ) );
+					AddChild( entGo, rgo );
+					if ( K( "parentname" ) is { Length: > 0 } spp ) parented.Add( (rgo, spp, origin) );
+				}
+				continue;
+			}
+			if ( cls == "func_useableladder" )
+			{
+				// a ladder is a line the player's origin climbs along; s&box climbs trigger boxes tagged "ladder", facing
+				// across their thin side. The wall it leans on is the nearest solid side.
+				var p0 = ParseVec( K( "point0" ) ); var p1 = ParseVec( K( "point1" ) );
+				var mid = (p0 + p1) / 2;
+				var height = MathF.Abs( p0.Z - p1.Z ) + 72;
+				var wallDir = Vector3.UnitX; var best = 2f;
+				foreach ( var d in new[] { Vector3.UnitX, -Vector3.UnitX, Vector3.UnitY, -Vector3.UnitY } )
+				{
+					var fr = world.TraceSolid( mid, mid + d * 96 );
+					if ( fr < best ) { best = fr; wallDir = d; }
+				}
+				var lgo = GameObject( "func_useableladder", new Vector3( mid.X, mid.Y, MathF.Min( p0.Z, p1.Z ) - 36 + height / 2 ),
+					FromDirection( wallDir ), "ladder" );
+				AddComponent( lgo, Component( "Sandbox.BoxCollider", ("Scale", V3( new Vector3( 24, 40, height ) )), ("Center", "0,0,0"), ("IsTrigger", true), ("Static", true) ) );
+				// getting off: like Source, a player at either end is moved to the nearest info_ladder_dismount there
+				var top = p0.Z > p1.Z ? p0 : p1; var bottom = p0.Z > p1.Z ? p1 : p0;
+				var dismounts = ents.Where( x => x.TryGetValue( "classname", out var dc ) && dc.Count > 0 && dc[0] == "info_ladder_dismount" && x.TryGetValue( "origin", out _ ) )
+					.Select( x => ParseVec( x["origin"][0] ) )
+					.Where( d => Vector3.Distance( d, top ) < 160 || Vector3.Distance( d, bottom ) < 160 )
+					.Select( d => $"{F( d.X )},{F( d.Y )},{F( d.Z )}" ).ToList();
+				AddComponent( lgo, Component( "MapLadder", ("Top", $"{F( top.X )},{F( top.Y )},{F( top.Z )}"), ("Bottom", $"{F( bottom.X )},{F( bottom.Y )},{F( bottom.Z )}"),
+					("Dismounts", string.Join( ";", dismounts )) ) );
+				AddChild( entGo, lgo );
+				behaviours++;
+				continue;
+			}
+			if ( cls == "env_cubemap" )
+			{
+				var go = GameObject( name, origin, Quaternion.Identity );
+				AddComponent( go, Component( "Sandbox.EnvmapProbe", ("Projection", "Sphere"), ("Bounds", new JsonObject { ["Mins"] = "-512,-512,-512", ["Maxs"] = "512,512,512" }) ) );
+				AddChild( entGo, go );
+				continue;
+			}
+			if ( cls == "env_fog_controller" )
+			{
+				var col = ParseVec( K( "fogcolor" ) ) / 255f;
+				var go = GameObject( name, origin, Quaternion.Identity );
+				var fStart = float.TryParse( K( "fogstart" ), Inv, out var fs ) ? fs : 0;
+				var fEnd = float.TryParse( K( "fogend" ), Inv, out var fe ) ? fe : 10000;
+				// Source fog: even distance fog that never gets thicker than fogmaxdensity
+				var fMax = float.TryParse( K( "fogmaxdensity" ), Inv, out var fm ) && fm > 0 ? Math.Clamp( fm, 0, 1 ) : 1;
+				// every controller becomes a fog; the one players start with is on, the rest wait for SetFogController
+				var fogOn = K( "fogenable" ) == "1";
+				var startsOn = e == defaultFog && fogOn && !fogDone;
+				if ( startsOn ) fogDone = true;
+				AddComponent( go, Component( "MapFog", ("TargetName", K( "targetname" ) ?? ""), ("FogOn", fogOn) ) );
+				var fogComp = Component( "Sandbox.Fog",
+					("FogEnabled", true), ("DistanceEnabled", true), ("Mode", "Distance"), ("DistanceMetric", "ViewDepth"),
+					("DistanceRange", $"{F( fStart )},{F( fEnd )}"), ("StartDistance", fStart), ("FalloffExponent", 1),
+					("MaximumOpacity", fMax), ("HeightEnabled", false), ("ColorSource", "Constant"),
+					("Color", $"{F( col.X )},{F( col.Y )},{F( col.Z )},1"), ("DirectionalColorEnabled", false), ("SunLightingEnabled", false) );
+				fogComp["__enabled"] = startsOn;
+				AddComponent( go, fogComp );
+				AddChild( entGo, go );
+				continue;
+			}
+			// brush entities: geometry now, behaviour (doors, buttons, triggers) in a later phase
+			if ( K( "model" ) is { } model && model.StartsWith( '*' ) && int.TryParse( model[1..], out var mi ) && mi > 0 && mi < world.Models.Length )
+			{
+				if ( cls is "trigger_multiple" or "trigger_once" or "trigger_teleport" or "trigger_hurt" )
+				{
+					// a touch volume that fires outputs, e.g. "door,Open" when someone walks up to a door
+					float TN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+					var tm = world.Models[mi];
+					var tmin = tm.Mins; var tmax = tm.Maxs;
+					if ( IsCentered( world, mi ) ) { tmin += origin; tmax += origin; }
+					var tgo = GameObject( name, (tmin + tmax) / 2, Quaternion.Identity );
+					AddComponent( tgo, Component( "MapTrigger",
+						("TargetName", K( "targetname" ) ?? ""),
+						("Extents", V3( (tmax - tmin) / 2 )),
+						("Wait", cls == "trigger_once" ? -1 : TN( "wait", 1 )),
+						("TeleportTo", cls == "trigger_teleport" ? K( "target" ) ?? "" : ""),
+						("Landmark", cls == "trigger_teleport" ? K( "landmark" ) ?? "" : ""),
+						("Disabled", TN( "StartDisabled", 0 ) != 0),
+						("Damage", cls == "trigger_hurt" ? TN( "damage", 10 ) : 0),
+						("OnTrigger", Outputs( e, "OnTrigger" )),
+						("OnStartTouch", Outputs( e, "OnStartTouch" )),
+						("OnStartTouchAll", Outputs( e, "OnStartTouchAll" )),
+						("OnEndTouch", Outputs( e, "OnEndTouch" )),
+						("OnEndTouchAll", Outputs( e, "OnEndTouchAll" )) ) );
+					AddChild( entGo, tgo );
+					behaviours++;
+					continue;
+				}
+				var invisible = cls.StartsWith( "trigger_" ) || cls is "func_areaportal" or "func_areaportalwindow" or "func_occluder" or "func_viscluster"
+					or "func_clip_vphysics" or "func_buyzone" or "func_bomb_target" or "func_hostage_rescue" or "func_ladder" or "func_precipitation" or "func_dustmotes" or "func_dustcloud" or "func_smokevolume"
+					|| cls.StartsWith( "env_" )
+					|| K( "rendermode" ) == "10";
+				if ( cls is "func_areaportal" or "func_areaportalwindow" ) thresholdBoxes.Add( (world.Models[mi].Mins, world.Models[mi].Maxs, cls) );
+				if ( invisible ) { skipped[cls] = skipped.GetValueOrDefault( cls ) + 1; continue; }
+				var go = GameObject( name, origin, Quaternion.Identity, cls ); // brush entity "angles" are a move direction, not a rotation
+				// entities players walk through: func_illusionary, and func_brush set to never be solid
+				var nonSolid = cls == "func_illusionary" || (cls is "func_brush" or "func_wall_toggle" && (K( "Solidity" ) ?? K( "solidity" )) == "1");
+				var behaviour = EntityBehaviour( cls, e, world.Models[mi], sounds );
+				var rides = Rides( K( "parentname" ) );
+				// rotating brush models are stored around their origin; others are in world space
+				var shift = origin != Vector3.Zero && world.Models[mi].Origin == Vector3.Zero && !IsCentered( world, mi );
+				// with GMod's lighting: draw the model's compiled faces, which carry its baked lightmap, and keep the brushes for collision
+				var faceLit = lightmapMeshes is not null;
+				if ( faceLit )
+				{
+					var fpolys = new List<Poly>();
+					for ( var fi = world.Models[mi].FirstFace; fi < world.Models[mi].FirstFace + world.Models[mi].NumFaces && fi < world.Faces.Length; fi++ )
+					{
+						var face = world.Faces[fi];
+						if ( face.DispInfo >= 0 || MaterialConverter.IsSkippedFace( world.MaterialOf( face.TexInfo ) ) ) continue;
+						var pts = world.FaceVertices( fi );
+						if ( pts.Count < 3 ) continue;
+						if ( MathF.Sign( Vector3.Dot( Newell( pts ), world.Planes[face.Plane].Normal ) ) != brushWinding ) pts.Reverse();
+						var poly = BrushGeometry.MakePoly( world, face.TexInfo, pts );
+						poly.PlaneIndex = face.Plane;
+						poly.LightFace = fi;
+						if ( Invisible( mats.Get( poly.Material ) ) ) continue;
+						poly.UvPoints = [.. poly.Points];
+						if ( shift ) for ( var i = 0; i < poly.Points.Count; i++ ) poly.Points[i] -= origin;
+						fpolys.Add( poly );
+					}
+					// s&box draws a lightmapped mesh as static (MeshComponent: IsStatic when it has lightmap textures), so it
+					// wouldn't follow a moving door: what moves is lit by GMod's ambient probes instead
+					var moves = rides || behaviour?["__type"]?.GetValue<string>() is "MapMover" or "MapDoorRotating" or "MapButton" or "MapAnimProp" or "MapTrain";
+					var vis = BrushObject( "faces", fpolys, mats, false, relativeTo: Vector3.Zero, isStatic: behaviour is null && !rides, lightmapScale: moves ? 0 : 1, separate: true, noCollision: true );
+					if ( moves && fpolys.Count > 0 )
+					{
+						var fp = fpolys.SelectMany( q => q.Points ).ToList();
+						moverCentres.Add( origin + (fp.Aggregate( Vector3.Min ) + fp.Aggregate( Vector3.Max )) / 2 );
+					}
+					if ( vis is not null ) AddChild( go, vis );
+				}
+				if ( behaviour?["__type"]?.GetValue<string>() is "MapMover" or "MapDoorRotating" or "MapTrain" )
+				{
+					var mm = world.Models[mi];
+					var off = origin != Vector3.Zero && IsCentered( world, mi ) ? origin : Vector3.Zero;
+					thresholdBoxes.Add( (mm.Mins + off, mm.Maxs + off, cls) );
+				}
+				foreach ( var bi in world.ModelBrushes( mi ) )
+				{
+					var polys = BrushGeometry.Brush( world, bi, s => !MaterialConverter.IsSkippedFace( world.MaterialOf( world.BrushSides[s].TexInfo ) ) );
+					if ( shift ) foreach ( var p in polys ) for ( var i = 0; i < p.Points.Count; i++ ) p.Points[i] -= origin;
+					if ( nonSolid && faceLit ) continue;
+					var child = BrushObject( $"brush_{bi}", polys, mats, false, relativeTo: Vector3.Zero, isStatic: behaviour is null && !rides, collisionOnly: faceLit, noCollision: nonSolid );
+					if ( child is null ) continue;
+					if ( behaviour is not null ) AddComponent( child, Component( "MapPressRelay" ) );
+					AddChild( go, child );
+				}
+				if ( ((JsonArray)go["Children"]!).Count == 0 ) continue;
+				if ( RenderColor( K ) is { } brushTint ) TintMeshes( go, brushTint );
+				// func_brush and friends: switched on and off by outputs (walls, force fields, hangar doors)
+				if ( behaviour is null && cls is "func_brush" or "func_wall_toggle" or "func_illusionary" && (K( "targetname" ) is { Length: > 0 } || K( "StartDisabled" ) == "1") )
+					behaviour = Component( "MapBrush", ("TargetName", K( "targetname" ) ?? ""), ("StartDisabled", K( "StartDisabled" ) == "1" || (cls == "func_wall_toggle" && ((int.TryParse( K( "spawnflags" ), out var wtf ) ? wtf : 0) & 1) != 0)) );
+				if ( behaviour is not null ) { AddComponent( go, behaviour ); behaviours++; }
+				if ( K( "targetname" ) is { Length: > 0 } fwName && fadeWindows.TryGetValue( fwName, out var fw ) )
+					AddComponent( go, Component( "MapFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit) ) );
+				if ( K( "parentname" ) is { Length: > 0 } parent ) parented.Add( (go, parent, origin) );
+				if ( K( "targetname" ) is { Length: > 0 } tname2 ) named[tname2] = (go, origin);
+				AddChild( entGo, go );
+				continue;
+			}
+			if ( cls.StartsWith( "prop_" ) && K( "model" ) is { Length: > 0 } mdlName && mdlName.EndsWith( ".mdl", StringComparison.OrdinalIgnoreCase ) )
+			{
+				var physics = cls.StartsWith( "prop_physics" );
+				var skinNo = int.TryParse( K( "skin" ), out var sk ) ? sk : 0;
+				dynProps.Add( (origin, FromAngles( ang.X, ang.Y, ang.Z ), mdlName, float.TryParse( K( "modelscale" ), Inv, out var dps ) && dps > 0.01f ? dps : 1,
+					K( "lightingorigin" ) is { Length: > 0 } lo && originOfName.TryGetValue( lo, out var loPos ) ? loPos : null,
+					null, physics || cls == "prop_door_rotating" || Rides( K( "parentname" ) )) );
+				if ( cls.StartsWith( "prop_dynamic" ) && (K( "DefaultAnim" ) is { Length: > 0 } || (K( "targetname" ) is { Length: > 0 } tnA && animTargets.Contains( tnA ))) )
+				{
+					var am = models.GetAnimated( mdlName, skinNo, animNames );
+					if ( am is not null )
+					{
+						dynProps[^1] = dynProps[^1] with { Moves = true };
+						var ago = AnimatedProp( name, origin, FromAngles( ang.X, ang.Y, ang.Z ), am, K( "DefaultAnim" ) ?? "", K( "solid" ) != "0", K( "targetname" ) ?? "", Outputs( e, "OnAnimationDone" ),
+							( part, facing ) => EnvGroup( part, IllumAt( mdlName, origin, FromAngles( ang.X, ang.Y, ang.Z ), float.TryParse( K( "modelscale" ), Inv, out var igs ) && igs > 0.01f ? igs : 1 ), facing ) );
+						var ascale = float.TryParse( K( "modelscale" ), Inv, out var ams ) && ams > 0.01f ? ams : 1;
+						if ( ascale != 1 ) ago["Scale"] = $"{F( ascale )},{F( ascale )},{F( ascale )}";
+						if ( K( "parentname" ) is { Length: > 0 } app ) parented.Add( (ago, app, origin) );
+						if ( K( "targetname" ) is { Length: > 0 } atn ) named[atn] = (ago, origin);
+						AddChild( entGo, ago );
+						propCount++; behaviours++;
+						continue;
+					}
+				}
+				var vmdl = models.Get( mdlName, physics, skinNo );
+				dynProps[^1] = dynProps[^1] with { Vmdl = vmdl };
+				if ( vmdl is null ) { skipped[cls + " (model missing)"] = skipped.GetValueOrDefault( cls + " (model missing)" ) + 1; continue; }
+				var go = GameObject( name, origin, FromAngles( ang.X, ang.Y, ang.Z ), cls );
+				var scale = float.TryParse( K( "modelscale" ), Inv, out var ms ) && ms > 0.01f ? ms : 1;
+				var drawVmdl = !physics && cls != "prop_door_rotating" && K( "parentname" ) is not { Length: > 0 } && !InSky( origin + new Vector3( 0, 0, 4 ) )
+					? PvsModel( vmdl, origin, FromAngles( ang.X, ang.Y, ang.Z ), scale, mdlName, skinNo ) : vmdl;
+				if ( scale != 1 ) go["Scale"] = $"{F( scale )},{F( scale )},{F( scale )}";
+				var solid = K( "solid" ) != "0";
+				AddComponent( go, Component( "Sandbox.ModelRenderer", ("Model", drawVmdl), ("RenderType", "On"), ("Tint", RenderColor( K ) ?? "1,1,1,1"), ("MaterialGroup", EnvGroup( drawVmdl, IllumAt( mdlName, origin, FromAngles( ang.X, ang.Y, ang.Z ), scale ) )) ) );
+				if ( solid ) AddComponent( go, Component( "Sandbox.ModelCollider", ("Model", vmdl), ("Static", !physics && cls != "prop_door_rotating" && !Rides( K( "parentname" ) )), ("IsTrigger", false) ) );
+				if ( physics ) AddComponent( go, Component( "Sandbox.Rigidbody", ("Gravity", true), ("MotionEnabled", true), ("StartAsleep", true) ) );
+				if ( cls != "prop_door_rotating" && K( "targetname" ) is { Length: > 0 } propTn )
+					AddComponent( go, Component( "MapBrush", ("TargetName", propTn), ("StartDisabled", K( "StartDisabled" ) == "1") ) );
+				if ( cls == "prop_door_rotating" )
+				{
+					float N( string key, float def ) => float.TryParse( K( key ), Inv, out var f ) ? f : def;
+					var flags = (int)N( "spawnflags", 0 );
+					var doorSounds = sounds.DoorSounds( Paths.Norm( mdlName ), skinNo, K );
+					AddComponent( go, Component( "MapDoorRotating",
+						("TargetName", K( "targetname" ) ?? ""),
+						("Distance", N( "distance", 90 )),
+						("Speed", N( "speed", 100 )),
+						("Wait", N( "returndelay", -1 )),
+						("Locked", (flags & 2048) != 0),
+						("UseOpens", (flags & 32768) == 0),
+						("OpenDirection", (int)N( "opendir", 0 )),
+						("Slave", K( "slavename" ) ?? ""),
+						("MoveSound", doorSounds.Move),
+						("OpenSound", doorSounds.Open),
+						("CloseSound", doorSounds.Close),
+						("LockedSound", doorSounds.Locked),
+						("OnOpen", Outputs( e, "OnOpen" )),
+						("OnClose", Outputs( e, "OnClose" )) ) );
+					behaviours++;
+				}
+				if ( K( "parentname" ) is { Length: > 0 } pp ) parented.Add( (go, pp, origin) );
+				if ( K( "targetname" ) is { Length: > 0 } ptn ) named[ptn] = (go, origin);
+				AddChild( entGo, go );
+				propCount++;
+				continue;
+			}
+			skipped[cls] = skipped.GetValueOrDefault( cls ) + 1;
+		}
+		// FireUser1..4 inputs: every runtime entity carries its OnUser outputs
+		var userOuts = new Dictionary<string, string[]>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var e0 in ents )
+		{
+			if ( !e0.TryGetValue( "targetname", out var tnl ) || tnl.Count == 0 ) continue;
+			var outs = new[] { Outputs( e0, "OnUser1" ), Outputs( e0, "OnUser2" ), Outputs( e0, "OnUser3" ), Outputs( e0, "OnUser4" ) };
+			if ( outs.Any( o => o.Length > 0 ) ) userOuts[tnl[0]] = outs;
+		}
+		void AddUser( JsonObject g )
+		{
+			if ( g["Components"] is JsonArray cs )
+				foreach ( var c in cs.OfType<JsonObject>() )
+					if ( c["__type"]?.GetValue<string>() is { } ty && ty.StartsWith( "Map" ) && c["TargetName"]?.GetValue<string>() is { Length: > 0 } ctn && userOuts.TryGetValue( ctn, out var uo ) )
+						for ( var u = 0; u < 4; u++ ) c[$"OnUser{u + 1}"] = uo[u];
+			if ( g["Children"] is JsonArray ks ) foreach ( var k in ks.OfType<JsonObject>() ) AddUser( k );
+		}
+		AddUser( entGo );
+		// parentname: brush entities that ride on another one (a button on an elevator)
+		foreach ( var (go, parent, org) in parented )
+		{
+			if ( !named.TryGetValue( parent, out var p ) || ReferenceEquals( p.Go, go ) ) continue;
+			((JsonArray)entGo["Children"]!).Remove( go );
+			go["Position"] = V3( org - p.Origin );
+			AddChild( p.Go, go );
+		}
+		w( $"  {behaviours} doors, elevators and buttons made interactive" );
+
+		var lightsGo = GameObject( "Lights", Vector3.Zero, Quaternion.Identity );
+		var ambient = world.Lights.FirstOrDefault( l => l.Type == 5 );
+		var lightCount = 0;
+		// lights the map switches on and off: GMod keeps them out of the main lightmap (their own light style), so
+		// here they are realtime lights with a switch, named after their entity
+		var namedLights = ents.Where( e => e.TryGetValue( "classname", out var c ) && c.Count > 0 && c[0] is "light" or "light_spot"
+			&& e.TryGetValue( "targetname", out var t ) && t.Count > 0 && t[0].Length > 0 ).ToList();
+		var switched = 0; var bakedSwitchable = 0;
+		foreach ( var l in world.Lights )
+		{
+			var go = WorldLightObject( l, ambient );
+			if ( go is null ) continue;
+			if ( l.Style != 0 )
+			{
+				var src = namedLights.FirstOrDefault( e => Vector3.Distance( ParseVec( e["origin"][0] ), l.Origin ) < 2 );
+				if ( src is not null )
+				{
+					var sf = src.TryGetValue( "spawnflags", out var sfv ) && int.TryParse( sfv[0], out var sfi ) ? sfi : 0;
+					go["Name"] = $"{src["classname"][0]} ({src["targetname"][0]})";
+					var startOn = (sf & 1) == 0;
+					AddComponent( go, Component( "MapLight", ("TargetName", src["targetname"][0]), ("StartOn", startOn) ) );
+					AddChild( lightsGo, go );
+					switched++;
+					if ( startOn && lightmapMeshes is not null && gmLight is { HasData: true } )
+					{
+						// GMod draws the light's own lightmap style (with its bounced light) while it's on: that goes into the
+						// baked lightmap, and the realtime light only lights props and players, as the baked lights do
+						gmLight.OnStyles.Add( l.Style );
+						foreach ( var comp in (JsonArray)go["Components"]! ) comp!["BakeLightIndex"] = lightCount % 255;
+						lightCount++;
+						bakedSwitchable++;
+					}
+					else foreach ( var comp in (JsonArray)go["Components"]! ) { comp!["Shadows"] = true; }
+					continue;
+				}
+			}
+			// GMod's lightmap already holds these lights: mark them baked so s&box doesn't add them again on lightmapped
+			// surfaces (their strengths there are zero); they still light props and players
+			// (every baked light's strength is zero in the lightmap, so lights past 255 can share an index)
+			if ( lightmapMeshes is not null )
+				foreach ( var comp in (JsonArray)go["Components"]! ) comp!["BakeLightIndex"] = lightCount % 255;
+			AddChild( lightsGo, go );
+			lightCount++;
+		}
+		roots.Add( (JsonNode)lightsGo );
+		if ( switched > 0 ) w( $"  {switched} switchable lights ({bakedSwitchable} start on: their GMod light style is in the lightmap)" );
+		if ( decalCount > 0 ) roots.Add( (JsonNode)decalsGo );
+		w( $"  {decalCount} decals" );
+
+		// ---- overlays (info_overlay: decals like road and helipad markings, baked into the map)
+		var overlayGo = GameObject( "Overlays", Vector3.Zero, Quaternion.Identity );
+		var overlayCount = 0;
+		foreach ( var ov in world.Overlays )
+		{
+			if ( ov.TexInfo < 0 || ov.TexInfo >= world.TexInfos.Length ) continue;
+			var mat = world.MaterialOf( ov.TexInfo );
+			var n = Vector3.Normalize( ov.Normal );
+			var bu = ov.BasisU.LengthSquared() > 1e-6f ? Vector3.Normalize( ov.BasisU ) : Vector3.UnitX;
+			var bv = Vector3.Normalize( Vector3.Cross( n, bu ) );
+			var lift = n * 0.5f;
+			var pts = ov.UvPoints.Select( p => ov.Origin + p.X * bu + p.Y * bv + lift ).ToList();
+			var uvs = new List<Vector3> { new( ov.U0, ov.V0, 0 ), new( ov.U0, ov.V1, 0 ), new( ov.U1, ov.V1, 0 ), new( ov.U1, ov.V0, 0 ) };
+			var normal = Vector3.Cross( pts[1] - pts[0], pts[2] - pts[0] );
+			if ( Vector3.Dot( normal, n ) < 0 ) { pts.Reverse(); uvs.Reverse(); }
+			if ( InSky( ov.Origin + n * 4 ) && SkyHidden( ov.Origin, n ) ) continue;
+			// like a decal, an overlay changes the colour of the surface under it: a rectangular one becomes a projected decal
+			if ( !InSky( ov.Origin + n * 4 ) && OverlayRect( ov, bu, bv ) is { } rect
+				&& ProjectedDecal( "overlay " + Path.GetFileName( mat ), mat, ov.Origin + rect.Center.X * bu + rect.Center.Y * bv, n, bu, bv, rect.Size.X, rect.Size.Y, mats,
+					(ov.U0, ov.U1, ov.V0, ov.V1) ) is { } od )
+			{
+				AddChild( overlayGo, od );
+				overlayCount++;
+				continue;
+			}
+			var ovFace = SurfaceFaceAt( world, ov.Origin );
+			var poly = new Poly { Points = pts, Material = mat, UAxis = Vector3.UnitX, VAxis = Vector3.UnitY, Scale = Vector2.One, Offset = Vector2.Zero, TexWidth = 1, TexHeight = 1, UvPoints = uvs,
+				LightFace = ovFace, PlaneIndex = ovFace >= 0 ? world.Faces[ovFace].Plane : -1, LightPoints = pts.Select( q => q - lift ).ToList() };
+			var go = SurfaceMarkObject( "overlay " + Path.GetFileName( mat ), poly, mats, !InSky( ov.Origin + n * 4 ) );
+			if ( go is null ) continue;
+			AddChild( InSky( ov.Origin + n * 4 ) ? sky3d : overlayGo, go );
+			overlayCount++;
+		}
+		roots.Add( (JsonNode)overlayGo );
+
+		// ---- static props
+		var propsGo = GameObject( "Static Props", Vector3.Zero, Quaternion.Identity );
+		var staticProps = 0; var staticMissing = 0;
+		var propLight = new List<(Vector3 Mins, Vector3 Maxs, Vector3[] Cube)>();
+		var propCentres = new List<Vector3>(); // of propLight: the centre of the box s&box draws
+		var unlitProps = new Dictionary<string, int>();
+		foreach ( var sp in bsp.StaticPropInstances() )
+		{
+			var vmdl = models.Get( sp.Model, false, sp.Skin );
+			if ( vmdl is null ) { staticMissing++; continue; }
+			if ( InSky( sp.Origin + new Vector3( 0, 0, 4 ) ) )
+			{
+				vmdl = SkyModel( vmdl, sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Scale, sp.Model, sp.Skin );
+				if ( vmdl.Length == 0 ) continue;
+			}
+			else vmdl = PvsModel( vmdl, sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Scale, sp.Model, sp.Skin );
+			var go = GameObject( Path.GetFileNameWithoutExtension( sp.Model ), sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ) );
+			if ( sp.Scale != 1 ) go["Scale"] = $"{F( sp.Scale )},{F( sp.Scale )},{F( sp.Scale )}";
+			AddComponent( go, Component( "Sandbox.ModelRenderer", ("Model", vmdl), ("RenderType", "On"), ("Tint", "1,1,1,1"), ("MaterialGroup", EnvGroup( vmdl, IllumAt( sp.Model, sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Scale ) )) ) );
+			var propInSky = InSky( sp.Origin + new Vector3( 0, 0, 4 ) );
+			if ( sp.Solid != 0 && !propInSky ) AddComponent( go, Component( "Sandbox.ModelCollider", ("Model", vmdl), ("Static", true), ("IsTrigger", false) ) );
+			AddChild( propInSky ? sky3d : propsGo, go );
+			staticProps++;
+			// GMod lights static props with vrad's per-vertex colours (sp_N.vhv in the map), not the world's lightmaps
+			if ( gmLight is { HasData: true } && !propInSky )
+			{
+				var vhv = (gmLight.Hdr ? scan.Read( $"sp_hdr_{sp.Index}.vhv" ) : null) ?? scan.Read( $"sp_{sp.Index}.vhv" );
+				if ( vhv is not null && models.StaticLighting( sp.Model, vhv, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Origin, sp.Scale ) is { } pl )
+				{
+					propLight.Add( pl );
+					propCentres.Add( models.Shape( vmdl ) is { } ps ? sp.Origin + Vector3.Transform( ps.Center * sp.Scale, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ) ) : (pl.Mins + pl.Maxs) / 2 );
+				}
+				else
+				{
+					unlitProps[sp.Model] = unlitProps.GetValueOrDefault( sp.Model ) + 1 + (vhv is null ? 1000 : 0);
+					dynProps.Add( (sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Model, sp.Scale, null, vmdl, false) );
+				}
+			}
+		}
+		roots.Add( (JsonNode)propsGo );
+		// copies of shiny models' materials for the env_cubemap each one sits by
+		foreach ( var (vmdl, groups) in envGroups ) models.SetMaterialGroups( vmdl, groups.Select( g => (g.Key, g.Value) ) );
+		if ( envGroups.Count > 0 ) w( $"  cubemap reflections: {envGroups.Count} shiny models, {envGroups.Sum( g => g.Value.Count )} cubemap copies" );
+		// entities and lights in the skybox's room (its props, sprites, trains) are part of the skybox: scaled up with it
+		var skyEnts = 0;
+		foreach ( var grp in new[] { entGo, lightsGo } )
+		{
+			var kids = (JsonArray)grp["Children"]!;
+			foreach ( var ch in kids.ToList() )
+			{
+				if ( ch is not JsonObject co || co["Position"]?.GetValue<string>() is not { } ps ) continue;
+				var epos = ParseVec( ps.Replace( ',', ' ' ) );
+				if ( !InSky( epos ) ) continue;
+				// the sun lights the whole map wherever its entity stands (often in the skybox room): it stays in the world
+				if ( co["Name"]?.GetValue<string>() == "Sun" ) continue;
+				kids.Remove( co );
+				var dp = dynProps.FindIndex( d => Vector3.Distance( d.Origin, epos ) < 0.5f );
+				if ( dp >= 0 && co["Components"] is JsonArray ecs && ecs.OfType<JsonObject>().FirstOrDefault( c => c["__type"]?.GetValue<string>() == "Sandbox.ModelRenderer" ) is { } emr
+					&& emr["Model"]?.GetValue<string>() is { } evm )
+				{
+					var cutModel = SkyModel( evm, epos, dynProps[dp].Rot, dynProps[dp].Scale, dynProps[dp].Model, 0 );
+					if ( cutModel.Length == 0 ) continue;
+					emr["Model"] = cutModel;
+				}
+				AddChild( sky3d, co );
+				skyEnts++;
+			}
+		}
+		if ( skyEnts > 0 ) w( $"  3D skybox: {skyEnts} entities and lights in the skybox's room" );
+		if ( skyCutTris > 0 ) w( $"  3D skybox: {skyCutTris} model triangles cut away (inside the playable map once scaled)" );
+		var skyChildren = ((JsonArray)sky3d["Children"]!).Count;
+		// Source draws the 3D skybox in its own pass behind the world, seen through sky faces; s&box's Skybox3D does the
+		// same with a scene of its own. The skybox room goes into <map>_skybox.scene, in its own (Source) units, and this
+		// object places it: scale from sky_camera, position -origin x scale, as Source maps the camera into the skybox.
+		JsonArray? skyRoots = null;
+		if ( skyChildren > 0 )
+		{
+			skyRoots = new JsonArray();
+			foreach ( var ch in ((JsonArray)sky3d["Children"]!).ToList() ) { ((JsonArray)sky3d["Children"]!).Remove( ch ); skyRoots.Add( ch ); }
+			// the skybox scene has no lights of its own but what stands in its room: it sees the map's sun too
+			foreach ( var lc in ((JsonArray)lightsGo["Children"]!).OfType<JsonObject>().Where( o => o["Name"]?.GetValue<string>() == "Sun" ).ToList() )
+				skyRoots.Add( NewGuids( lc.DeepClone() ) );
+			AddComponent( sky3d, Component( "Sandbox.Skybox3D", ("SkyboxScene", $"maps/{bsp.Name}/{bsp.Name}_skybox.scene") ) );
+			roots.Add( (JsonNode)sky3d );
+			if ( skyCam is not null && skyCam.TryGetValue( "fogenable", out var fe ) && fe[0] == "1" ) w( "  3D skybox fog (sky_camera fogenable) not converted yet" );
+		}
+
+		// ---- what never moves is static, like the BSP it came from: static lights are baked (GMod's vrad), and only
+		// static geometry and props are in the bake. Moving entities (doors, elevators) stay dynamic.
+		foreach ( var root in roots )
+			if ( root is JsonObject ro && ro["Name"]?.GetValue<string>() is "World" or "World Faces" or "Displacements" or "Lights" or "Static Props" or "Decals" or "3D Skybox" )
+				MarkStatic( ro );
+
+		// ---- light probes for the lightmap bake: without a volume s&box fits one around everything, the 3D skybox included,
+		// and fills it with millions of probes. This one covers the playable world only.
+		var probeSize = Vector3.One * 1024;
+		if ( playMin.X <= playMax.X )
+		{
+			playMin -= new Vector3( 64 ); playMax += new Vector3( 64 );
+			probeSize = playMax - playMin;
+			var probesGo = GameObject( "Light Probes", Vector3.Zero, Quaternion.Identity );
+			AddComponent( probesGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( playMin ), ["Maxs"] = V3( playMax ) }), ("Priority", 0) ) );
+			// one volume per prop that stays put, holding GMod's lighting of it: static props their own baked lighting, others the
+			// engine's. s&box gives each object the one volume that holds its box's centre, so a prop's volume is only a speck
+			// around that centre. A volume as big as the prop would also catch whatever stands inside its box: a doorframe's
+			// light would replace the room's on the door in it, a lift shaft's on the lift.
+			var sameCentre = 0;
+			var propVols = new List<(string Name, Vector3 Centre, Vector3[] Cube)>();
+			for ( var pi = 0; pi < propLight.Count; pi++ ) propVols.Add( ("prop_light", propCentres[pi], propLight[pi].Cube) );
+			if ( propLight.Count > 0 ) w( $"  GMod static prop lighting: {propLight.Count} of {staticProps} props" );
+			foreach ( var (m, n) in unlitProps ) w( $"    no GMod lighting: {m} x{n % 1000}" + (n >= 1000 ? " (no light file in the map)" : " (light file doesn't match the model)") );
+			// leaf ambient cubes light everything else (moving props, players), in the lighting space the map's lightmaps use.
+			// A map compiled with only one of them gets the other, scaled to match its static props' own lighting.
+			var leafAmb = gmLight is { HasData: true } ? LeafAmbient.Load( bsp, world, gmLight.Hdr ) : null;
+			// the engine adds the map's compiled lights to models at run time on top of the leaf ambient (bounced light only)
+			var mlights = gmLight is { HasData: true } ? BspWorld.ReadLights( bsp, gmLight.Hdr ? 54 : 15 ) : [];
+			// a switchable light that starts off gives models nothing; it's a realtime light once the map turns it on
+			mlights = mlights.Where( l => gmLight!.OnStyles.Contains( l.Style ) ).ToArray();
+			var direct = mlights.Length > 0 ? new ModelLighting( world, mlights ) : null;
+			if ( Environment.GetEnvironmentVariable( "MP_PROBE" ) is { Length: > 0 } probeAt )
+				foreach ( var pa in probeAt.Split( ';' ) )
+				{
+					var pp = ParseVec( pa ); var pc = new Vector3[6]; var pc2 = new Vector3[6];
+					var okA = leafAmb?.Sample( pp, pc, 0 ) ?? false;
+					direct?.AddDirect( pp, pc2, 0 );
+					w( $"  probe {pa}: ambient({okA}) " + string.Join( " ", pc.Select( v => $"{v.X:0.###},{v.Y:0.###},{v.Z:0.###}" ) ) + " | direct " + string.Join( " ", pc2.Select( v => $"{v.X:0.###},{v.Y:0.###},{v.Z:0.###}" ) ) );
+				}
+			// static props' GMod lighting, for lighting what has none of its own when the map has no usable leaf ambient
+			var staticLit = propLight.Select( p => (Center: (p.Mins + p.Maxs) / 2, Area: world.AreaAt( (p.Mins + p.Maxs) / 2 ), p.Cube) ).ToList();
+			// check: static props' baked vertex lighting against what the engine would give a model at the same spot
+			if ( staticLit.Count >= 8 && (leafAmb is not null || direct is not null) )
+			{
+				var ratios = new List<float>();
+				var lc = new Vector3[6];
+				foreach ( var q in staticLit.Take( 400 ) )
+				{
+					Array.Clear( lc );
+					if ( leafAmb is not null && !leafAmb.Sample( q.Center, lc, 0 ) ) continue;
+					direct?.AddDirect( q.Center, lc, 0 );
+					float a = 0, b = 0;
+					for ( var f = 0; f < 6; f++ ) { a += q.Cube[f].X + q.Cube[f].Y + q.Cube[f].Z; b += lc[f].X + lc[f].Y + lc[f].Z; }
+					if ( a > 1e-4f && b > 1e-6f ) ratios.Add( a / b );
+				}
+				if ( ratios.Count > 0 ) { ratios.Sort(); w( $"  model lighting check: static props' own lighting is x{ratios[ratios.Count / 2]:0.###} of leaf ambient + {direct?.LightCount ?? 0} lights ({ratios.Count} props)" ); }
+			}
+			bool NearStatic( Vector3 at, Vector3[] cube )
+			{
+				var area = world.AreaAt( at );
+				var near = staticLit.Where( q => q.Area == area ).Select( q => (q, d: Vector3.DistanceSquared( q.Center, at )) ).Where( x => x.d < 768f * 768f ).OrderBy( x => x.d ).Take( 8 ).ToList();
+				if ( near.Count == 0 ) return false;
+				Array.Clear( cube );
+				var tw = 0f;
+				foreach ( var (q, d) in near ) { var wgt = 1f / (d + 64f); tw += wgt; for ( var f = 0; f < 6; f++ ) cube[f] += q.Cube[f] * wgt; }
+				for ( var f = 0; f < 6; f++ ) cube[f] /= tw;
+				return true;
+			}
+			if ( leafAmb is not null || staticLit.Count > 0 )
+			{
+				// props the engine lights: one volume each with the light at the model's lighting origin. What moves (doors that
+				// swing, slide or play an animation, physics props, riders) takes the probes where it is instead, so its light
+				// follows it and each side of a door gets its own room's
+				int still = 0, moving = 0;
+				foreach ( var (o, r, m, sc, lightAt, vmdl, movesAbout) in dynProps )
+				{
+					if ( models.Bounds( m ) is not { } b ) continue;
+					var shape = vmdl is null ? null : models.Shape( vmdl );
+					if ( movesAbout && leafAmb is not null )
+					{
+						moving++;
+						var bmin = new Vector3( float.MaxValue ); var bmax = new Vector3( float.MinValue );
+						var (lo, hi) = shape is null ? (b.Mins, b.Maxs) : (shape.Mins, shape.Maxs);
+						for ( var k = 0; k < 8; k++ )
+						{
+							var wc = o + Vector3.Transform( new Vector3( (k & 1) != 0 ? hi.X : lo.X, (k & 2) != 0 ? hi.Y : lo.Y, (k & 4) != 0 ? hi.Z : lo.Z ) * sc, r );
+							bmin = Vector3.Min( bmin, wc ); bmax = Vector3.Max( bmax, wc );
+						}
+						moverCentres.Add( (bmin + bmax) / 2 );
+						if ( !InSky( o ) && !(vmdl ?? "").EndsWith( "_phys.vmdl" ) ) thresholdBoxes.Add( (bmin, bmax, "prop") ); // a door, not something that gets carried about
+						continue;
+					}
+					var cube = new Vector3[6];
+					var illum = lightAt ?? o + Vector3.Transform( b.Illum * sc, r );
+					if ( leafAmb is not null ? !leafAmb.Sample( illum, cube, 0 ) : direct is null && !NearStatic( illum, cube ) ) continue;
+					direct?.AddModelDirect( illum, shape is null ? [] : shape.Vertices.Select( v => (o + Vector3.Transform( v.P * sc, r ), Vector3.Transform( v.N, r )) ).ToList(), cube );
+					if ( lightAt is not null && Environment.GetEnvironmentVariable( "MP_LIGHTORIGIN" ) is not null )
+						w( $"    lightingorigin {m} at {o}: " + string.Join( " ", cube.Select( v => $"{v.X:0.###},{v.Y:0.###},{v.Z:0.###}" ) ) );
+					propVols.Add( ("dynamic_prop_light", o + Vector3.Transform( (shape?.Center ?? (b.Mins + b.Maxs) / 2) * sc, r ), cube) );
+					still++;
+				}
+
+				w( $"  GMod model lighting for {still} props (leaf ambient + {direct?.LightCount ?? 0} compiled lights), {moving} moving ones lit where they are" + (leafAmb is null && direct is null ? " (from nearby static props: the map has no leaf ambient for its lightmaps)" : "") );
+			}
+			for ( var vi = 0; vi < propVols.Count; vi++ )
+			{
+				var (vname, vc, cube) = propVols[vi];
+				var vmin = new Vector3( -0.5f ); var vmax = new Vector3( 0.5f );
+				// something that moves has its centre in the same spot (a door dead centre in its frame): keep the volume off it
+				foreach ( var mc in moverCentres )
+				{
+					var d = mc - vc;
+					if ( MathF.Abs( d.X ) > 0.6f || MathF.Abs( d.Y ) > 0.6f || MathF.Abs( d.Z ) > 0.6f ) continue;
+					var ax = MathF.Abs( d.X ) >= MathF.Abs( d.Y ) && MathF.Abs( d.X ) >= MathF.Abs( d.Z ) ? 0 : MathF.Abs( d.Y ) >= MathF.Abs( d.Z ) ? 1 : 2;
+					if ( MathF.Abs( d[ax] ) < 0.02f ) { sameCentre++; continue; }
+					if ( d[ax] > 0 ) vmax[ax] = MathF.Min( vmax[ax], d[ax] / 2 ); else vmin[ax] = MathF.Max( vmin[ax], d[ax] / 2 );
+				}
+				var vGo = GameObject( $"{vname}_{vi}", vc, Quaternion.Identity );
+				AddComponent( vGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( vmin ), ["Maxs"] = V3( vmax ) }), ("Priority", 10) ) );
+				AddComponent( vGo, Component( "MapAmbientProbes", ("Cube", string.Join( ",", cube.SelectMany( c => new[] { c.X, c.Y, c.Z } ).Select( F ) )) ) );
+				AddChild( probesGo, vGo );
+			}
+			if ( sameCentre > 0 ) w( $"  {sameCentre} moving objects share a prop's exact centre and take its light" );
+			if ( leafAmb is not null )
+			{
+				// GMod's own ambient light for models, from the BSP: no s&box bake needed
+				var ambRel = $"maps/{bsp.Name}/{bsp.Name}_lightmap/ambient.txt";
+				var ambPath = Path.Combine( projectRoot, "Assets", ambRel );
+				Directory.CreateDirectory( Path.GetDirectoryName( ambPath )! );
+				// a fine probe volume around each room threshold: the opening plus a margin into the rooms on both sides
+				var thr = new List<(Vector3, Vector3)>();
+				foreach ( var (tmin, tmax, tcls) in thresholdBoxes )
+				{
+					var ext = tmax - tmin;
+					if ( ext.X > 2048 || ext.Y > 2048 || ext.Z > 4096 || ext.X <= 0 ) continue;
+					var c = (tmin + tmax) / 2;
+					var half = Vector3.Max( ext / 2 + new Vector3( 48 ), new Vector3( 64 ) );
+					thr.Add( (c - half, c + half) );
+				}
+				var blocks = AmbientProbes.Write( leafAmb, direct, playMin, playMax, ambPath, w, thresholds: thr );
+				var ambStamp = blocks is null ? "" : Convert.ToHexString( System.IO.Hashing.XxHash64.Hash( File.ReadAllBytes( ambPath ) ) );
+				var bi = 0;
+				foreach ( var b in blocks ?? [] )
+				{
+					// each block lights what's inside it; higher priority than the bake volume around the whole map
+					// placed at its middle: where two overlap, s&box takes the one whose own position is nearest
+					var bc = (b.Mins + b.Maxs) / 2;
+					var bGo = GameObject( $"ambient_{bi++}", bc, Quaternion.Identity );
+					AddComponent( bGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( b.Mins - bc ), ["Maxs"] = V3( b.Maxs - bc ) }), ("Priority", b.N < 16 ? 5 : 1) ) );
+					AddComponent( bGo, Component( "MapAmbientProbes", ("DataPath", ambRel), ("Stamp", ambStamp), ("Cells", b.N), ("Offset", b.Offset) ) );
+					AddChild( probesGo, bGo );
+				}
+			}
+			roots.Add( (JsonNode)probesGo );
+		}
+		w( skyArea > 0 ? $"  3D skybox: {skyChildren} pieces in {bsp.Name}_skybox.scene, drawn behind the world at 1:{F( skyScale )} (s&box Skybox3D)" : "  no 3D skybox" );
+		// ---- visibility: Source sends (and so draws) an entity only to players whose area connects to the entity's areas
+		// through open areaportals. The BSP tree, leaf areas and areaportals go to a file; func_areaportal(window)
+		// entities open and close the portals at run time, with their doors or by distance.
+		{
+			var visRel = $"maps/{bsp.Name}/{bsp.Name}_vis.txt";
+			File.WriteAllText( Path.Combine( assets, visRel ), world.VisText( bsp ) );
+			var portalCount = 0;
+			foreach ( var e in ents )
+			{
+				string? KV( string k ) => e.TryGetValue( k, out var v ) && v.Count > 0 ? v[0] : null;
+				var cls = KV( "classname" );
+				if ( cls is not ("func_areaportal" or "func_areaportalwindow") ) continue;
+				if ( !int.TryParse( KV( "portalnumber" ), out var key ) ) continue;
+				var window = cls == "func_areaportalwindow";
+				var pgo = GameObject( $"{cls} ({KV( "targetname" ) ?? key.ToString()})", Vector3.Zero, Quaternion.Identity );
+				AddComponent( pgo, Component( "MapAreaPortal", ("TargetName", KV( "targetname" ) ?? ""), ("PortalKey", key), ("Door", window ? "" : KV( "target" ) ?? ""),
+					("StartOpen", window || KV( "StartOpen" ) != "0"),
+					("FadeDist", window && float.TryParse( KV( "FadeDist" ), Inv, out var fd ) ? fd : 0f) ) );
+				AddChild( entGo, pgo );
+				portalCount++;
+			}
+			var visGo = GameObject( "Map Visibility", Vector3.Zero, Quaternion.Identity );
+			AddComponent( visGo, Component( "MapVisibility", ("DataPath", visRel) ) );
+			roots.Add( (JsonNode)visGo );
+			w( $"  visibility: {portalCount} areaportals, entities drawn only where their area connects (Source's rule)" );
+		}
+		roots.Add( (JsonNode)entGo );
+		if ( lightmapMeshes is { Count: > 0 } )
+		{
+			// tells MapPorter where s&box put each mesh in the lightmap, once the map is opened in the editor
+			var lmProbe = GameObject( "MapPorter Lightmap Layout", Vector3.Zero, Quaternion.Identity );
+			AddComponent( lmProbe, Component( "MapLightmapProbe", ("MapName", bsp.Name) ) );
+			roots.Add( (JsonNode)lmProbe );
+		}
+
+		// ---- sky
+		var skyGo = GameObject( "2D Skybox", Vector3.Zero, Quaternion.Identity, "skybox" );
+		var skyMat = skyName is null ? null : mats.Sky( skyName );
+		AddComponent( skyGo, Component( "Sandbox.SkyBox2D", ("SkyMaterial", skyMat ?? "materials/skybox/skybox_day_01.vmat"), ("SkyIndirectLighting", lightmapMeshes is null), ("Tint", "1,1,1,1") ) );
+		roots.Insert( 0, (JsonNode)skyGo );
+		if ( skyRoots is not null )
+		{
+			// with a 3D skybox s&box draws the 2D sky of the skybox's scene, behind it (as Source draws the 2D sky behind the 3D one)
+			var skyGo2 = GameObject( "2D Skybox", Vector3.Zero, Quaternion.Identity, "skybox" );
+			AddComponent( skyGo2, Component( "Sandbox.SkyBox2D", ("SkyMaterial", skyMat ?? "materials/skybox/skybox_day_01.vmat"), ("SkyIndirectLighting", true), ("Tint", "1,1,1,1") ) );
+			skyRoots.Insert( 0, (JsonNode)skyGo2 );
+			var skyScene = new JsonObject
+			{
+				["__guid"] = Guid.NewGuid().ToString(),
+				["GameObjects"] = skyRoots,
+				["SceneProperties"] = new JsonObject { ["NetworkInterpolation"] = true, ["TimeScale"] = 1, ["WantsSystemScene"] = false, ["Metadata"] = new JsonObject { ["Title"] = bsp.Name + " skybox" } },
+				["ResourceVersion"] = 3,
+				["Title"] = bsp.Name + " skybox",
+				["Description"] = null,
+				["__references"] = new JsonArray(),
+				["__version"] = 3,
+			};
+			var skyScenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + "_skybox.scene" );
+			Directory.CreateDirectory( Path.GetDirectoryName( skyScenePath )! );
+			File.WriteAllText( skyScenePath, skyScene.ToJsonString( new JsonSerializerOptions { WriteIndented = false, TypeInfoResolver = CacheJson.Default } ) );
+		}
+
+		roots.Add( (JsonNode)Display( gmLight?.Hdr ?? false, ents, colorCorrections > 0 ) );
+		w( $"  display: {(gmLight?.Hdr ?? false ? "Source's HDR auto exposure" : "LDR, no tonemapping or exposure")}, as in GMod" + (colorCorrections > 0 ? $"; {colorCorrections} color_correction" : "") );
+
+		var info = GameObject( "Scene Information", Vector3.Zero, Quaternion.Identity );
+		AddComponent( info, Component( "Sandbox.SceneInformation", ("Title", bsp.Name), ("Description", $"Converted from Garry's Mod by MapPorter ({DateTime.Now:yyyy-MM-dd})") ) );
+		roots.Insert( 0, (JsonNode)info );
+
+		var scene = new JsonObject
+		{
+			["__guid"] = Guid.NewGuid().ToString(),
+			["GameObjects"] = roots,
+			["SceneProperties"] = new JsonObject
+			{
+				["NetworkInterpolation"] = true,
+				["TimeScale"] = 1,
+				["WantsSystemScene"] = true,
+				["Metadata"] = new JsonObject { ["Title"] = bsp.Name },
+				["NavMesh"] = new JsonObject { ["Enabled"] = false, ["IncludeStaticBodies"] = true, ["IncludeKeyframedBodies"] = true, ["EditorAutoUpdate"] = true, ["AgentHeight"] = 64, ["AgentRadius"] = 16, ["AgentStepSize"] = 18, ["AgentMaxSlope"] = 40, ["ExcludedBodies"] = "", ["IncludedBodies"] = "" },
+				// GMod's lighting is baked (vrad): s&box's lightmap bake is the equivalent. Press Bake in the scene's Lightmap settings once per conversion.
+				["Lightmap"] = new JsonObject { ["Size"] = "Size4096", ["Quality"] = "Medium", ["Denoise"] = true, ["RealtimeSunShadows"] = true, ["Bounces"] = 2, ["AmbientOcclusion"] = 128, ["BakeFog"] = false, ["ProbeSpacing"] = ProbeSpacing( probeSize ) },
+			},
+			["ResourceVersion"] = 3,
+			["Title"] = bsp.Name,
+			["Description"] = null,
+			["__references"] = new JsonArray(),
+			["__version"] = 3,
+		};
+		if ( lightmapMeshes is { Count: > 0 } && gmLight is not null )
+		{
+			var lmSettings = (JsonObject)scene["SceneProperties"]!["Lightmap"]!;
+			var uvs = opt.LightmapUvs;
+			if ( uvs is null && opt.SboxDir is not null && Directory.Exists( Path.Combine( opt.SboxDir, "data" ) ) )
+				uvs = Directory.EnumerateFiles( Path.Combine( opt.SboxDir, "data" ), $"mapporter_lm_{bsp.Name}.txt", SearchOption.AllDirectories )
+					.OrderByDescending( File.GetLastWriteTimeUtc ).FirstOrDefault();
+			if ( uvs is not null ) w( $"  lightmap layout file: {uvs}" );
+			LightmapWriter.Write( gmLight, lightmapMeshes, lmSettings, projectRoot, bsp.Name, w, uvs );
+		}
+		lightmapMeshes = null;
+		var scenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + ".scene" );
+		Directory.CreateDirectory( Path.GetDirectoryName( scenePath )! );
+		File.WriteAllText( scenePath, scene.ToJsonString( new JsonSerializerOptions { WriteIndented = false, TypeInfoResolver = CacheJson.Default } ) );
+
+		w( "" );
+		w( $"Baked {bsp.Name} -> {scenePath}" );
+		w( $"  {lightCount} lights" );
+		w( $"  {brushCount} world brushes, {world.DispInfos.Length} displacements, {mats.MaterialsWritten} materials, {mats.TexturesWritten} textures written" );
+		w( $"  {overlayCount} overlays" );
+		w( $"  {staticProps} static props, {propCount} entity props, {models.ModelsWritten} models written" + (staticMissing > 0 ? $" ({staticMissing} static props skipped)" : "") );
+		w( $"  {sounds.SoundsWritten} sounds written, {soundscapes} soundscape areas ({sounds.ScapesWritten} soundscapes written)" );
+		w( $"  {sprites} glow sprites, {beams} light beams" );
+		foreach ( var p in sounds.Problems.Distinct().Take( 20 ) ) w( "    sound: " + p );
+		if ( models.Problems.Count > 0 )
+		{
+			w( $"  {models.Problems.Distinct().Count()} model problems:" );
+			foreach ( var p in models.Problems.Distinct().Take( 40 ) ) w( "    " + p );
+		}
+		if ( skipped.Count > 0 )
+		{
+			w( "  Entities not converted yet:" );
+			foreach ( var (k, v) in skipped ) w( $"    {v,4}  {k}" );
+		}
+		if ( mats.Problems.Count > 0 )
+		{
+			w( $"  {mats.Problems.Count} material problems:" );
+			foreach ( var p in mats.Problems.Distinct().Take( 60 ) ) w( "    " + p );
+		}
+	}
+
+	static bool SamePlane( BspWorld.Plane a, BspWorld.Plane b ) => Vector3.Dot( a.Normal, b.Normal ) > 0.999f && MathF.Abs( a.Dist - b.Dist ) < 0.5f;
+
+	static bool IsCentered( BspWorld w, int model )
+	{
+		var m = w.Models[model];
+		var c = (m.Mins + m.Maxs) / 2;
+		return c.Length() < Math.Max( 64, (m.Maxs - m.Mins).Length() );
+	}
+
+	/// <summary>An entity's "rendercolor" (and "renderamt" when its render mode blends) as an s&box colour, or null when white.</summary>
+	static string? RenderColor( Func<string, string?> K )
+	{
+		var rc = K( "rendercolor" );
+		if ( rc is null ) return null;
+		var p = rc.Split( ' ', StringSplitOptions.RemoveEmptyEntries );
+		if ( p.Length < 3 || !float.TryParse( p[0], Inv, out var r ) || !float.TryParse( p[1], Inv, out var g ) || !float.TryParse( p[2], Inv, out var b ) ) return null;
+		var a = 255f;
+		if ( K( "rendermode" ) is { } rm && rm != "0" && float.TryParse( K( "renderamt" ), Inv, out var ra ) ) a = ra;
+		if ( r >= 255 && g >= 255 && b >= 255 && a >= 255 ) return null;
+		return $"{F( r / 255 )},{F( g / 255 )},{F( b / 255 )},{F( a / 255 )}";
+	}
+
+	static void TintMeshes( JsonObject go, string color )
+	{
+		if ( go["Components"] is JsonArray cs )
+			foreach ( var c in cs.OfType<JsonObject>() )
+				if ( c["__type"]?.GetValue<string>() == "Sandbox.MeshComponent" && c["RenderType"]?.GetValue<string>() != "Off" ) c["Color"] = color;
+		if ( go["Children"] is JsonArray ks ) foreach ( var k in ks.OfType<JsonObject>() ) TintMeshes( k, color );
+	}
+
+	/// <summary>Source "angles"-style move direction (pitch yaw roll) as a vector.</summary>
+	static Vector3 AngleForward( Vector3 a )
+	{
+		var p = a.X * MathF.PI / 180; var y = a.Y * MathF.PI / 180;
+		return new Vector3( MathF.Cos( p ) * MathF.Cos( y ), MathF.Cos( p ) * MathF.Sin( y ), -MathF.Sin( p ) );
+	}
+
+	/// <summary>Outputs of one kind ("OnPressed") as "target,input,param,delay" lines.</summary>
+	static string Outputs( Dictionary<string, List<string>> e, string key )
+	{
+		var list = e.FirstOrDefault( kv => string.Equals( kv.Key, key, StringComparison.OrdinalIgnoreCase ) ).Value;
+		return list is null ? "" : string.Join( "\n", list.Select( v => v.Replace( '\u001b', ',' ) ) );
+	}
+
+	/// <summary>The MapPorter runtime component for a moving or pressable brush entity, or null.</summary>
+	static JsonObject? EntityBehaviour( string cls, Dictionary<string, List<string>> e, BspWorld.Model model, SoundConverter sounds )
+	{
+		string? K( string key ) => e.TryGetValue( key, out var v ) && v.Count > 0 ? v[0] : null;
+		float N( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+		var flags = (int)N( "spawnflags", 0 );
+		var target = K( "targetname" ) ?? "";
+		var size = model.Maxs - model.Mins;
+		switch ( cls )
+		{
+			case "func_door":
+			case "func_movelinear":
+			{
+				var dir = AngleForward( ParseVec( K( "movedir" ) ) );
+				float dist;
+				if ( cls == "func_movelinear" ) dist = N( "movedistance", 100 );
+				else dist = MathF.Abs( dir.X ) * size.X + MathF.Abs( dir.Y ) * size.Y + MathF.Abs( dir.Z ) * size.Z - N( "lip", 0 );
+				var door = cls == "func_door";
+				// a door with no name and no use flag opens when touched, as in Source
+				var touch = door && ((flags & 1024) != 0 || ((flags & 256) == 0 && target.Length == 0));
+				var ext = size / 2 + new Vector3( 48 );
+				var openStart = sounds.Get( door ? K( "noise1" ) : K( "startsound" ) );
+				var openStop = sounds.Get( door ? K( "noise2" ) : K( "stopsound" ) );
+				return Component( "MapMover",
+					("TargetName", target),
+					("MoveDirection", V3( dir )),
+					("Distance", MathF.Max( 0, dist )),
+					("Speed", N( "speed", 100 )),
+					("Wait", door ? N( "wait", 4 ) : -1),
+					("StartPosition", door ? (N( "spawnpos", 0 ) > 0 ? 1 : 0) : Math.Clamp( N( "startposition", 0 ), 0, 1 )),
+					("UseOpens", door && (flags & 256) != 0),
+					("TouchOpens", touch),
+					("Toggle", door && (flags & 32) != 0),
+					("Locked", (flags & 2048) != 0),
+					("TouchExtents", V3( ext )),
+					("OnOpen", Outputs( e, "OnOpen" )),
+					("OnClose", Outputs( e, "OnClose" )),
+					("OnFullyOpen", Outputs( e, "OnFullyOpen" )),
+					("OnFullyClosed", Outputs( e, "OnFullyClosed" )),
+					("OpenStartSound", openStart),
+					("OpenStopSound", openStop),
+					("CloseStartSound", K( "startclosesound" ) is { Length: > 1 } scs ? sounds.Get( scs ) : openStart),
+					("CloseStopSound", K( "closesound" ) is { Length: > 1 } cs ? sounds.Get( cs ) : openStop) );
+			}
+			case "func_door_rotating":
+			{
+				var dist = N( "distance", 90 );
+				if ( (flags & 2) != 0 ) dist = -dist;
+				return Component( "MapDoorRotating",
+					("TargetName", target),
+					("Distance", dist),
+					("Speed", N( "speed", 100 )),
+					("Wait", (flags & 32) != 0 ? -1 : N( "wait", 4 )),
+					("Locked", (flags & 2048) != 0),
+					("UseOpens", (flags & 256) != 0),
+					// one-way doors always swing the same way; others swing away from whoever opens them
+					("OpenDirection", (flags & 16) != 0 ? 1 : 0),
+					("Axis", (flags & 64) != 0 ? 1 : (flags & 128) != 0 ? 2 : 0),
+					("MoveSound", sounds.Get( K( "noise1" ) )),
+					("CloseSound", sounds.Get( K( "noise2" ) )),
+					("OnOpen", Outputs( e, "OnOpen" )),
+					("OnClose", Outputs( e, "OnClose" )) );
+			}
+			case "func_tanktrain":
+			case "func_tracktrain":
+				// moves along its path_track chain; "startspeed" is its top speed, "speed" the speed it starts with
+				return Component( "MapTrain",
+					("TargetName", target),
+					("FirstPath", K( "target" ) ?? ""),
+					("MaxSpeed", MathF.Abs( N( "startspeed", 100 ) )),
+					("InitialSpeed", N( "speed", 0 )),
+					("Height", N( "height", 0 )),
+					("OnTrainStart", Outputs( e, "OnStart" )),
+					("OnNext", Outputs( e, "OnNext" )),
+					("StartSound", sounds.Get( K( "StartSound" ) )),
+					("MoveSound", sounds.Get( K( "MoveSound" ) )),
+					("StopSound", sounds.Get( K( "StopSound" ) )) );
+			case "func_button":
+				return Component( "MapButton",
+					("TargetName", target),
+					("OnPressed", Outputs( e, "OnPressed" )),
+					("Wait", N( "wait", 1 )),
+					("UseActivates", (flags & 1024) != 0 || (flags & 256) == 0),
+					("Locked", (flags & 2048) != 0),
+					("Toggle", (flags & 32) != 0),
+					("OnIn", Outputs( e, "OnIn" )),
+					("OnOut", Outputs( e, "OnOut" )),
+					("OnUseLocked", Outputs( e, "OnUseLocked" )),
+					("OnDamaged", Outputs( e, "OnDamaged" )),
+					("DamageActivates", (flags & 512) != 0),
+					("PressSound", int.TryParse( K( "sounds" ), out var bs ) && bs > 0 ? sounds.Get( $"Buttons.snd{bs}" ) : "") );
+		}
+		return null;
+	}
+
+	/// <summary>Puts the runtime components (doors, buttons...) into the project's Code folder.</summary>
+	/// <summary>Light-probe spacing for the bake. s&box traces probes after the lightmap's surfaces in the same GPU batches,
+	/// and a probe costs far more than a surface texel, so a dense grid makes one batch run past the 20 s GPU timeout on
+	/// slower cards. Probes only light moving things (players, physics props), so the grid is kept to about 20k probes.</summary>
+	const int StaticFlag = 0x8000;
+	static void MarkStatic( JsonObject go )
+	{
+		go["Flags"] = (go["Flags"]?.GetValue<int>() ?? 0) | StaticFlag;
+		if ( go["Children"] is JsonArray kids ) foreach ( var k in kids ) if ( k is JsonObject ko ) MarkStatic( ko );
+	}
+
+	static int ProbeSpacing( Vector3 size )
+	{
+		const double Budget = 20_000;
+		var volume = Math.Max( 1.0, (double)size.X * size.Y * size.Z );
+		var spacing = Math.Cbrt( volume / Budget );
+		return Math.Max( 64, (int)Math.Ceiling( spacing / 32 ) * 32 );
+	}
+
+	static void WriteRuntimeCode( string projectRoot, Action<string> w )
+	{
+		foreach ( var name in new[] { "MapEntities.csx", "MapLightmapProbe.csx", "MapAmbientProbes.csx", "MapColorCorrection.csx", "mapporter_color_correction.shader" } )
+		{
+			using var res = typeof( Baker ).Assembly.GetManifestResourceStream( name );
+			if ( res is null ) continue;
+			using var reader = new StreamReader( res );
+			var code = reader.ReadToEnd();
+			var folder = name.EndsWith( ".shader" ) ? "shaders" : "scripts";
+			var path = Path.Combine( projectRoot, "Assets", folder, "mapporter", name );
+			if ( File.Exists( path ) && File.ReadAllText( path ) == code ) continue;
+			Directory.CreateDirectory( Path.GetDirectoryName( path )! );
+			File.WriteAllText( path, code );
+			w( $"  wrote Assets/{folder}/mapporter/{name}" );
+		}
+	}
+
+	/// <summary>An infodecal: the decal texture laid flat on the closest world face, aligned to that face's texture axes like Source does.</summary>
+	/// <summary>The map face a decal or overlay at this point sits on: the closest face whose plane passes within 16
+	/// units of it and whose bounds contain it.</summary>
+	static int SurfaceFaceAt( BspWorld world, Vector3 origin )
+	{
+		var best = -1; var bestDist = 16f;
+		for ( var f = 0; f < world.Faces.Length; f++ )
+		{
+			var face = world.Faces[f];
+			if ( face.DispInfo >= 0 ) continue;
+			var pl = world.Planes[face.Plane];
+			var d = MathF.Abs( Vector3.Dot( pl.Normal, origin ) - pl.Dist );
+			if ( d >= bestDist ) continue;
+			var mat = world.MaterialOf( face.TexInfo );
+			if ( mat.StartsWith( "tools/" ) ) continue;
+			var pts = world.FaceVertices( f );
+			var min = pts.Aggregate( Vector3.Min ) - new Vector3( 1 ); var max = pts.Aggregate( Vector3.Max ) + new Vector3( 1 );
+			if ( origin.X < min.X - 16 || origin.Y < min.Y - 16 || origin.Z < min.Z - 16 || origin.X > max.X + 16 || origin.Y > max.Y + 16 || origin.Z > max.Z + 16 ) continue;
+			best = f; bestDist = d;
+		}
+		return best;
+	}
+
+	static JsonObject? Decal( BspWorld world, ScanResult scan, MaterialConverter mats, string texture, Vector3 origin, bool lit )
+	{
+		var material = Paths.Norm( texture );
+		var vmtData = scan.Read( Paths.WithExt( "materials/" + material, ".vmt" ) );
+		if ( vmtData is null ) return null;
+		var (_, kv) = Scanner.ParseVmt( System.Text.Encoding.UTF8.GetString( vmtData ) );
+		var scale = kv.TryGetValue( "$decalscale", out var ds ) && float.TryParse( ds, Inv, out var dsv ) && dsv > 0 ? dsv : 1f;
+		int tw = 128, th = 128;
+		if ( kv.TryGetValue( "$basetexture", out var bt ) && scan.Read( Paths.WithExt( "materials/" + bt, ".vtf" ) ) is { Length: > 20 } vtf )
+		{
+			tw = BitConverter.ToUInt16( vtf, 16 ); th = BitConverter.ToUInt16( vtf, 18 );
+		}
+		var w = tw * scale; var h = th * scale;
+
+		var best = SurfaceFaceAt( world, origin );
+		if ( best < 0 ) return null;
+		var bf = world.Faces[best];
+		var plane = world.Planes[bf.Plane];
+		var n = plane.Normal;
+		// Source's R_DecalComputeBasis for a static decal: u is the texture's right, v its down
+		Vector3 u, v;
+		if ( MathF.Abs( n.Z ) > 0.70710678f )
+		{
+			u = Vector3.UnitX;
+			v = Vector3.Cross( u, n );
+			u = Vector3.Cross( n, v );
+		}
+		else
+		{
+			v = -Vector3.UnitZ;
+			u = Vector3.Cross( n, v );
+			v = Vector3.Cross( u, n );
+		}
+		u = Vector3.Normalize( u ); v = Vector3.Normalize( v );
+		var c = origin - n * (Vector3.Dot( n, origin ) - plane.Dist) + n * 0.5f;
+		var pts4 = new List<Vector3> { c - u * w / 2 - v * h / 2, c - u * w / 2 + v * h / 2, c + u * w / 2 + v * h / 2, c + u * w / 2 - v * h / 2 };
+		var uvs = new List<Vector3> { new( 0, 0, 0 ), new( 0, 1, 0 ), new( 1, 1, 0 ), new( 1, 0, 0 ) };
+		if ( Vector3.Dot( Vector3.Cross( pts4[1] - pts4[0], pts4[2] - pts4[0] ), n ) < 0 ) { pts4.Reverse(); uvs.Reverse(); }
+		// as in Source, a decal changes the colour of the surface it sits on, which is then lit like the surface (by
+		// its lightmap): s&box's projected decals do exactly that
+		if ( lit && ProjectedDecal( "decal " + Path.GetFileName( material ), material, c - n * 0.5f, n, u, v, w, h, mats, null ) is { } pd ) return pd;
+		var poly = new Poly { Points = pts4, Material = material, UAxis = Vector3.UnitX, VAxis = Vector3.UnitY, Scale = Vector2.One, Offset = Vector2.Zero, TexWidth = 1, TexHeight = 1, UvPoints = uvs,
+			LightFace = best, PlaneIndex = bf.Plane, LightPoints = pts4.Select( q => q - n * 0.5f ).ToList() };
+		return SurfaceMarkObject( "decal " + Path.GetFileName( material ), poly, mats, lit );
+	}
+
+	/// <summary>An overlay whose four corners make a rectangle along its own axes: its centre and size there.</summary>
+	static (Vector2 Center, Vector2 Size)? OverlayRect( BspWorld.Overlay ov, Vector3 bu, Vector3 bv )
+	{
+		if ( ov.UvPoints.Length != 4 ) return null;
+		var xs = ov.UvPoints.Select( p => p.X ).ToList(); var ys = ov.UvPoints.Select( p => p.Y ).ToList();
+		float x0 = xs.Min(), x1 = xs.Max(), y0 = ys.Min(), y1 = ys.Max();
+		if ( x1 - x0 < 1 || y1 - y0 < 1 ) return null;
+		foreach ( var p in ov.UvPoints )
+			if ( MathF.Min( MathF.Abs( p.X - x0 ), MathF.Abs( p.X - x1 ) ) > 0.5f || MathF.Min( MathF.Abs( p.Y - y0 ), MathF.Abs( p.Y - y1 ) ) > 0.5f ) return null;
+		// corner 0 at (U0,V0), 1 at (U0,V1), 2 at (U1,V1), 3 at (U1,V0): u must run along +x and v along +y
+		var p0 = ov.UvPoints[0]; var p2 = ov.UvPoints[2];
+		if ( !(p0.X < p2.X && p0.Y < p2.Y) ) return null;
+		return (new Vector2( (x0 + x1) / 2, (y0 + y1) / 2 ), new Vector2( x1 - x0, y1 - y0 ));
+	}
+
+	/// <summary>A Source decal or overlay as an s&box projected decal (Sandbox.Decal with a .decal definition): it
+	/// replaces the colour of the surface under it, which is then lit like that surface, as in Source. right/down are
+	/// the texture's right and down on the surface; crop is the part of the texture used (u0, u1, v0, v1).</summary>
+	static JsonObject? ProjectedDecal( string name, string material, Vector3 onSurface, Vector3 n, Vector3 right, Vector3 down, float width, float height,
+		MaterialConverter mats, (float U0, float U1, float V0, float V1)? crop )
+	{
+		var vmat = mats.Get( material );
+		var vmatPath = Path.Combine( assetsDir, vmat );
+		if ( !File.Exists( vmatPath ) ) return null;
+		var text = File.ReadAllText( vmatPath );
+		var color = System.Text.RegularExpressions.Regex.Match( text, "TextureColor \"([^\"]+\\.tga)\"" );
+		if ( !color.Success ) return null;
+		var tex = color.Groups[1].Value;
+		var shader = System.Text.RegularExpressions.Regex.Match( text, "// source: .*\\((\\w+)\\)" ).Groups[1].Value;
+		var blend = shader is "decalmodulate" or "modulate" ? "Multiply" : text.Contains( "F_ADDITIVE_BLEND 1" ) ? "Additive" : "Alpha";
+		int cl = 0, ct = 0, cr = 0, cb = 0;
+		var cropKey = "";
+		if ( crop is { } cp && (cp.U0 > 0.001f || cp.V0 > 0.001f || cp.U1 < 0.999f || cp.V1 < 0.999f) )
+		{
+			var (tw, th) = TgaSize( Path.Combine( assetsDir, tex ) );
+			if ( tw <= 0 ) return null;
+			float u0 = MathF.Min( cp.U0, cp.U1 ), u1 = MathF.Max( cp.U0, cp.U1 ), v0 = MathF.Min( cp.V0, cp.V1 ), v1 = MathF.Max( cp.V0, cp.V1 );
+			if ( u0 < -0.001f || v0 < -0.001f || u1 > 1.001f || v1 > 1.001f ) return null; // tiled overlays stay meshes
+			cl = (int)MathF.Round( u0 * tw ); cr = (int)MathF.Round( (1 - u1) * tw ); ct = (int)MathF.Round( v0 * th ); cb = (int)MathF.Round( (1 - v1) * th );
+			cropKey = $"_c{cl}_{ct}_{cr}_{cb}";
+		}
+		// the decal projects along its forward (into the surface); its left and up span the texture, read right-way-up
+		// by someone facing the surface. A mirrored basis can't be a rotation: flip the texture instead
+		var fwd = Vector3.Normalize( -n );
+		var up = Vector3.Normalize( -down );
+		var left = Vector3.Cross( up, fwd );
+		var mirror = Vector3.Dot( -left, right ) < 0;
+		if ( mirror ) cropKey += "_m";
+		var defRel = "decals/mapporter/" + Path.ChangeExtension( vmat, null ).Replace( "materials/", "" ) + cropKey + ".decal";
+		var defPath = Path.Combine( assetsDir, defRel );
+		var def = new JsonObject
+		{
+			["ColorTexture"] = new JsonObject
+			{
+				["$compiler"] = "texture", ["$source"] = "imagefile",
+				["data"] = new JsonObject
+				{
+					["Lossless"] = false, ["FilePath"] = tex, ["MaxSize"] = 4096, ["ConvertHeightToNormals"] = false, ["NormalScale"] = 1, ["Rotate"] = 0,
+					["FlipVertical"] = false, ["FlipHorizontal"] = mirror,
+					["Cropping"] = new JsonObject { ["Left"] = cl, ["Top"] = ct, ["Right"] = cr, ["Bottom"] = cb },
+					["Padding"] = new JsonObject { ["Left"] = 0, ["Top"] = 0, ["Right"] = 0, ["Bottom"] = 0 },
+					["InvertColor"] = false, ["Tint"] = "1,1,1,1", ["Blur"] = 0, ["Sharpen"] = 0, ["Brightness"] = 1, ["Contrast"] = 1, ["Saturation"] = 1, ["Hue"] = 0,
+					["Colorize"] = false, ["TargetColor"] = "1,1,1,1", ["CacheToDisk"] = true, ["FormatOverride"] = "RGBA8888",
+				},
+				["compiled"] = null,
+			},
+			["NormalTexture"] = null, ["RoughMetalOcclusionTexture"] = null, ["EmissiveTexture"] = null, ["EmissionEnergy"] = 1, ["HeightTexture"] = null,
+			["ParallaxStrength"] = 1, ["CoverageAmount"] = 1, ["Tint"] = "1,1,1,1", ["BlendMode"] = blend, ["ColorMix"] = 1,
+			["Width"] = 1, ["Height"] = 1, ["FilterMode"] = "Anisotropic", ["__references"] = new JsonArray(), ["__version"] = 0,
+		};
+		var json = def.ToJsonString( new JsonSerializerOptions { WriteIndented = true } );
+		Directory.CreateDirectory( Path.GetDirectoryName( defPath )! );
+		if ( !File.Exists( defPath ) || File.ReadAllText( defPath ) != json ) File.WriteAllText( defPath, json );
+		var m = new Matrix4x4( fwd.X, fwd.Y, fwd.Z, 0, left.X, left.Y, left.Z, 0, up.X, up.Y, up.Z, 0, 0, 0, 0, 1 );
+		var rot = Quaternion.Normalize( Quaternion.CreateFromRotationMatrix( m ) );
+		var go = GameObject( name, onSurface, rot );
+		AddComponent( go, Component( "Sandbox.Decal",
+			("AttenuationAngle", 1), ("ColorMix", 1), ("ColorTint", "1,1,1,1"), ("Decals", new JsonArray( defRel )), ("Depth", 4),
+			("LifeTime", 0), ("Looped", false), ("Parallax", 1), ("Rotation", 0), ("Scale", 1), ("SequenceId", 0), ("SheetSequence", false),
+			("Size", $"{F( width )},{F( height )}"), ("SortLayer", 0), ("Transient", false), ("__version", 3) ) );
+		return go;
+	}
+
+	static (int W, int H) TgaSize( string path )
+	{
+		try
+		{
+			using var f = File.OpenRead( path );
+			var hdr = new byte[18];
+			if ( f.Read( hdr, 0, 18 ) < 18 ) return (0, 0);
+			return (hdr[12] | (hdr[13] << 8), hdr[14] | (hdr[15] << 8));
+		}
+		catch { return (0, 0); }
+	}
+
+	/// <summary>A decal or overlay mesh, lightmapped from the map face under it when the map has GMod lighting.</summary>
+	static JsonObject? SurfaceMarkObject( string name, Poly poly, MaterialConverter mats, bool lightmapped )
+	{
+		var lit = lightmapped && lightmapMeshes is not null && poly.LightFace >= 0;
+		var mb = new MeshBuilder { Triangulate = lit };
+		mb.Add( poly );
+		if ( mb.IsEmpty ) return null;
+		var c = mb.Center();
+		var center = new Vector3( MathF.Round( c.X ), MathF.Round( c.Y ), MathF.Round( c.Z ) );
+		var go = GameObject( name, center, Quaternion.Identity );
+		var comp = MeshComp( mb.ToJson( center, mats.Get ), "None", "Off", true );
+		comp["HideInGame"] = false;
+		comp["RenderType"] = "Off";
+		AddComponent( go, comp );
+		if ( lit ) lightmapMeshes!.Add( new LightmapMesh( comp, 1, mb.LightTriangles( center ) ) );
+		return go;
+	}
+
+	/// <summary>A prop_dynamic that plays its model's animations: one child per moving part, posed by MapAnimProp.</summary>
+	static JsonObject AnimatedProp( string name, Vector3 origin, Quaternion rot, AnimatedModel am, string defaultAnim, bool solid, string targetName, string onDone, Func<string, Vector3?, string?> envGroup )
+	{
+		var go = GameObject( name, origin, rot );
+		var start = am.Seqs.FirstOrDefault( q => q.Name.Equals( defaultAnim, StringComparison.OrdinalIgnoreCase ) )
+			?? am.Seqs.FirstOrDefault( q => q.Name.StartsWith( "idle", StringComparison.OrdinalIgnoreCase ) );
+		var lp = start?.Pos[0] ?? am.BindPos; var lr = start?.Rot[0] ?? am.BindRot;
+		var n = am.Parents.Length;
+		var wp = new Vector3[n]; var wr = new Quaternion[n];
+		for ( var b = 0; b < n; b++ )
+		{
+			var par = am.Parents[b];
+			if ( par >= 0 && par < b ) { wr[b] = Quaternion.Normalize( wr[par] * lr[b] ); wp[b] = wp[par] + Vector3.Transform( lp[b], wr[par] ); }
+			else { wr[b] = Quaternion.Normalize( lr[b] ); wp[b] = lp[b]; }
+		}
+		foreach ( var (bone, vmdl) in am.Parts )
+		{
+			var part = GameObject( $"bone_{bone}", wp[bone], wr[bone] );
+			// the whole model reflects one env_cubemap, the one by its lighting origin, but each side only what's in front of it:
+			// a door between a lit room and the dark outside doesn't show the room's light outside
+			if ( am.Sides.TryGetValue( bone, out var sides ) && sides.Count > 0 )
+				foreach ( var (facing, sideVmdl) in sides )
+				{
+					var side = GameObject( Path.GetFileNameWithoutExtension( sideVmdl ), Vector3.Zero, Quaternion.Identity );
+					AddComponent( side, Component( "Sandbox.ModelRenderer", ("Model", sideVmdl), ("RenderType", "On"), ("Tint", "1,1,1,1"),
+						("MaterialGroup", envGroup( sideVmdl, Vector3.Transform( facing, rot * wr[bone] ) )) ) );
+					AddChild( part, side );
+				}
+			else AddComponent( part, Component( "Sandbox.ModelRenderer", ("Model", vmdl), ("RenderType", "On"), ("Tint", "1,1,1,1"), ("MaterialGroup", envGroup( vmdl, null )) ) );
+			if ( solid ) AddComponent( part, Component( "Sandbox.ModelCollider", ("Model", vmdl), ("Static", false), ("IsTrigger", false) ) );
+			AddChild( go, part );
+		}
+		var sb = new StringBuilder();
+		string R( float v ) => (MathF.Abs( v ) < 1e-5f ? 0 : v).ToString( "0.####", Inv );
+		foreach ( var q in am.Seqs )
+		{
+			if ( sb.Length > 0 ) sb.Append( '|' );
+			sb.Append( q.Name ).Append( ';' ).Append( R( q.Fps ) ).Append( ';' ).Append( q.Loop ? 1 : 0 ).Append( ';' ).Append( q.Frames ).Append( ';' );
+			var first = true;
+			for ( var f = 0; f < q.Frames; f++ )
+				for ( var b = 0; b < n; b++ )
+				{
+					var pp = q.Pos[f][b]; var rr = Quaternion.Normalize( q.Rot[f][b] );
+					foreach ( var x in new[] { pp.X, pp.Y, pp.Z, rr.X, rr.Y, rr.Z, rr.W } ) { if ( !first ) sb.Append( ',' ); sb.Append( R( x ) ); first = false; }
+				}
+		}
+		AddComponent( go, Component( "MapAnimProp",
+			("TargetName", targetName),
+			("Parents", string.Join( ",", am.Parents )),
+			("Animations", sb.ToString()),
+			("DefaultAnimation", start?.Name ?? defaultAnim),
+			("OnAnimationDone", onDone) ) );
+		return go;
+	}
+
+	/// <summary>A color_correction's lookup table (32x32x32 RGB bytes, red fastest, whatever the file is called) as the
+	/// 1024x32 strip MapColorGrade draws with; its asset path, or null when the file isn't one.</summary>
+	static string? ColorTable( ScanResult scan, string map, string? file, string assets )
+	{
+		if ( file is not { Length: > 0 } ) return null;
+		var raw = scan.Read( Paths.Norm( file ) );
+		if ( raw is null || raw.Length < 32 * 32 * 32 * 3 ) return null;
+		var strip = new byte[1024 * 32 * 4];
+		for ( var b = 0; b < 32; b++ )
+			for ( var g = 0; g < 32; g++ )
+				for ( var r = 0; r < 32; r++ )
+				{
+					var from = ((b * 32 + g) * 32 + r) * 3; var to = (g * 1024 + b * 32 + r) * 4;
+					strip[to] = raw[from]; strip[to + 1] = raw[from + 1]; strip[to + 2] = raw[from + 2]; strip[to + 3] = 255;
+				}
+		var rel = $"maps/{map}/{map}_cc_{Path.GetFileNameWithoutExtension( file ).ToLowerInvariant()}.txt";
+		var path = Path.Combine( assets, rel );
+		Directory.CreateDirectory( Path.GetDirectoryName( path )! );
+		File.WriteAllText( path, Convert.ToBase64String( strip ) );
+		return rel;
+	}
+
+	/// <summary>How the finished picture reaches the screen. s&box's own camera applies a film curve (AgX), an exposure of up
+	/// to 3x and bloom, which wash bright colours out to white. GMod shows an LDR map's light as it is, and an HDR map's
+	/// times an auto exposure (env_tonemap_controller's range), both clipped at white.</summary>
+	static JsonObject Display( bool hdr, List<Dictionary<string, List<string>>> ents, bool colorCorrection )
+	{
+		float min = 1, max = 1;
+		if ( hdr )
+		{
+			// the engine's mat_autoexposure_min and _max, unless the map sets its own as it starts
+			min = 0.5f; max = 2;
+			foreach ( var e in ents )
+			{
+				if ( !e.TryGetValue( "classname", out var c ) || c.Count == 0 || c[0] != "logic_auto" ) continue;
+				foreach ( var o in e.Where( kv => kv.Key.StartsWith( "On", StringComparison.OrdinalIgnoreCase ) ).SelectMany( kv => kv.Value ) )
+				{
+					var p = o.Split( o.Contains( '\x1b' ) ? '\x1b' : ',' );
+					if ( p.Length < 3 || !float.TryParse( p[2], System.Globalization.NumberStyles.Float, Inv, out var v ) || v <= 0 ) continue;
+					if ( p[1].Equals( "SetAutoExposureMin", StringComparison.OrdinalIgnoreCase ) ) min = v;
+					else if ( p[1].Equals( "SetAutoExposureMax", StringComparison.OrdinalIgnoreCase ) ) max = v;
+				}
+			}
+			max = Math.Max( min, max );
+		}
+		var go = GameObject( "Display", Vector3.Zero, Quaternion.Identity );
+		AddComponent( go, Component( "Sandbox.PostProcessVolume", ("SceneVolume", new JsonObject { ["Type"] = "Infinite" }), ("Priority", 0), ("BlendWeight", 1), ("EditorPreview", true) ) );
+		AddComponent( go, Component( "Sandbox.Tonemapping", ("__version", 3), ("Mode", "Linear"), ("ExposureMethod", "RGB"), ("AutoExposureEnabled", hdr),
+			("MinimumExposure", min), ("MaximumExposure", max), ("ExposureCompensation", 0), ("Rate", 1) ) );
+		if ( !hdr ) AddComponent( go, Component( "Sandbox.Bloom", ("__version", 1), ("Strength", 0) ) );
+		if ( colorCorrection ) AddComponent( go, Component( "MapColorGrade" ) );
+		return go;
+	}
+
+	static bool Invisible( string vmat ) => vmat.StartsWith( "materials/tools/" ) && vmat != "materials/tools/toolsblack.vmat";
+
+	static JsonObject MeshComp( JsonObject mesh, string collision, string render, bool isStatic ) =>
+		Component( "Sandbox.MeshComponent", ("Collision", collision), ("Color", "1,1,1,1"), ("HideInGame", render == "Off"), ("IsTrigger", false), ("Mesh", mesh), ("RenderType", render), ("SmoothingAngle", 40), ("Static", isStatic) );
+
+	/// <summary>One brush. Tool faces (nodraw, clip, skybox...) are kept for collision but never drawn:
+	/// a brush that mixes them gets a hidden collision mesh plus a visible child mesh without them.</summary>
+	static JsonObject? BrushObject( string name, List<Poly> polys, MaterialConverter mats, bool water, Vector3? relativeTo = null, bool isStatic = true, bool collisionOnly = false, bool castShadows = false, float lightmapScale = 0, bool separate = false, bool noCollision = false )
+	{
+		var lightmapped = lightmapScale > 0 && lightmapMeshes is not null && !collisionOnly && polys.All( p => !Invisible( mats.Get( p.Material ) ) );
+		var mb = new MeshBuilder { Triangulate = lightmapped, Separate = separate };
+		foreach ( var p in polys ) mb.Add( p );
+		if ( mb.IsEmpty ) return null;
+		if ( !separate && !mb.IsManifold() )
+		{
+			// a brush whose welded corners make a bowtie: keep each face's own corners instead
+			mb = new MeshBuilder { Triangulate = lightmapped, Separate = true };
+			foreach ( var p in polys ) mb.Add( p );
+			if ( mb.IsEmpty ) return null;
+		}
+		var center = relativeTo ?? mb.Center();
+		center = new Vector3( MathF.Round( center.X ), MathF.Round( center.Y ), MathF.Round( center.Z ) );
+		var go = GameObject( name, center, Quaternion.Identity );
+		var collision = water || noCollision ? "None" : "Mesh";
+		if ( collisionOnly )
+		{
+			AddComponent( go, MeshComp( mb.ToJson( center, mats.Get ), collision, castShadows ? "ShadowsOnly" : "Off", isStatic ) );
+			return go;
+		}
+		var visible = polys.Where( p => !Invisible( mats.Get( p.Material ) ) ).ToList();
+		if ( visible.Count == polys.Count )
+		{
+			var comp = MeshComp( mb.ToJson( center, mats.Get ), collision, "On", isStatic );
+			AddComponent( go, comp );
+			if ( lightmapped ) lightmapMeshes!.Add( new LightmapMesh( comp, lightmapScale, mb.LightTriangles( center ) ) );
+			return go;
+		}
+		AddComponent( go, MeshComp( mb.ToJson( center, mats.Get ), collision, "Off", isStatic ) );
+		if ( visible.Count > 0 )
+		{
+			var vb = new MeshBuilder();
+			foreach ( var p in visible ) vb.Add( p );
+			if ( !vb.IsEmpty )
+			{
+				var child = GameObject( "visible", Vector3.Zero, Quaternion.Identity );
+				AddComponent( child, MeshComp( vb.ToJson( center, mats.Get ), "None", "On", isStatic ) );
+				AddChild( go, child );
+			}
+		}
+		return go;
+	}
+
+	static Quaternion FromDirection( Vector3 dir )
+	{
+		dir = Vector3.Normalize( dir );
+		var yaw = MathF.Atan2( dir.Y, dir.X ) * 180 / MathF.PI;
+		var pitch = MathF.Asin( Math.Clamp( -dir.Z, -1, 1 ) ) * 180 / MathF.PI;
+		return FromAngles( pitch, yaw, 0 );
+	}
+
+	/// <summary>A compiled Source light as an s&box light. Source stores linear colour and 1/(c + l*d + q*d^2) falloff.</summary>
+	static JsonObject? WorldLightObject( BspWorld.WorldLight l, BspWorld.WorldLight ambient )
+	{
+		const float LightScale = 1.0f; // calibrate against GMod screenshots
+		var c = l.Intensity * LightScale;
+		var colorStr = $"{F( c.X )},{F( c.Y )},{F( c.Z )},1";
+		var maxI = MathF.Max( l.Intensity.X, MathF.Max( l.Intensity.Y, l.Intensity.Z ) );
+		float RadiusFor( float threshold )
+		{
+			if ( l.Radius > 0 ) return l.Radius;
+			// distance where the light falls to `threshold`: c + l d + q d^2 = maxI / threshold
+			var target = maxI / threshold - l.Constant;
+			if ( l.Quadratic > 1e-9f ) return MathF.Max( 32, (-l.Linear + MathF.Sqrt( l.Linear * l.Linear + 4 * l.Quadratic * MathF.Max( 0, target ) )) / (2 * l.Quadratic) );
+			if ( l.Linear > 1e-9f ) return MathF.Max( 32, target / l.Linear );
+			return 2048;
+		}
+		switch ( l.Type )
+		{
+			case 1: // point
+			case 0: // emissive surface
+			{
+				var go = GameObject( l.Type == 0 ? "surface light" : "light", l.Origin, Quaternion.Identity, "light_point,light" );
+				// Source's own falloff, 1 / (c + l d + q d^2): s&box's point light takes the same three terms (its
+				// quadratic one in units of 1/10000)
+				AddComponent( go, Component( "Sandbox.PointLight", ("LightColor", colorStr), ("Radius", Math.Min( 4096, RadiusFor( 0.01f ) )),
+					("ConstantAttenuation", l.Constant), ("LinearAttenuation", l.Linear), ("Attenuation", l.Quadratic * 10000f), ("Shadows", false), ("MixedShadows", false) ) );
+				return go;
+			}
+			case 2: // spot
+			{
+				var go = GameObject( "light_spot", l.Origin, FromDirection( l.Normal ), "light_spot,light" );
+				var inner = MathF.Acos( Math.Clamp( l.StopDot, -1, 1 ) ) * 180 / MathF.PI;
+				var outer = MathF.Acos( Math.Clamp( l.StopDot2, -1, 1 ) ) * 180 / MathF.PI;
+				AddComponent( go, Component( "Sandbox.SpotLight", ("LightColor", colorStr), ("Radius", Math.Min( 4096, RadiusFor( 0.01f ) )), ("ConeInner", inner), ("ConeOuter", Math.Max( outer, inner )), ("Attenuation", 1.5f), ("Shadows", false), ("MixedShadows", false) ) );
+				return go;
+			}
+			case 3: // sun (light_environment)
+			{
+				var go = GameObject( "Sun", l.Origin, FromDirection( l.Normal ), "light_directional,light" );
+				var a = ambient.Intensity;
+				// with GMod's lightmaps the sun's shadows are already baked in; realtime ones only add acne on top
+				AddComponent( go, Component( "Sandbox.DirectionalLight", ("LightColor", colorStr), ("Shadows", lightmapMeshes is null), ("MixedShadows", lightmapMeshes is null), ("SkyColor", $"{F( a.X )},{F( a.Y )},{F( a.Z )},1") ) );
+				return go;
+			}
+			default: return null; // 5 = sky ambient, folded into the sun
+		}
+	}
+
+	static string AmbientColor( string? s )
+	{
+		var l = (s ?? "120 140 160 40").Split( ' ', StringSplitOptions.RemoveEmptyEntries ).Select( x => float.TryParse( x, Inv, out var f ) ? f : 0 ).ToList();
+		while ( l.Count < 4 ) l.Add( 40 );
+		var k = l[3] / 200f;
+		return $"{F( l[0] / 255f * k )},{F( l[1] / 255f * k )},{F( l[2] / 255f * k )},1";
+	}
+}
+
+readonly record struct Box( Vector3 Min, Vector3 Max )
+{
+	public bool Contains( Vector3 p ) => p.X >= Min.X && p.Y >= Min.Y && p.Z >= Min.Z && p.X <= Max.X && p.Y <= Max.Y && p.Z <= Max.Z;
+}

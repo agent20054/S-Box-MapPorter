@@ -1,0 +1,522 @@
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace MapPorter;
+
+/// <summary>Converts Source materials (.vmt + .vtf) into s&box materials (.vmat + .tga) inside a project's Assets folder.</summary>
+sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<string> log )
+{
+	public bool FlipNormalGreen { get; init; } = true;
+	public bool DetailTextures { get; init; } = true;   // Source 1 normal maps are DirectX style, s&box expects OpenGL style
+	readonly Dictionary<string, string> done = new( StringComparer.Ordinal );    // source material -> vmat path
+	readonly Dictionary<string, (int W, int H)?> textures = new( StringComparer.Ordinal );
+	public readonly List<string> Problems = [];
+	public int TexturesWritten, MaterialsWritten;
+	/// <summary>The map's average env_cubemap colour (linear): what a shiny Source surface reflects on average.</summary>
+	public System.Numerics.Vector3 EnvAverage { get; set; } = new( 0.25f );
+	// while converting a variant for one spot of the map: the env_cubemap there, and the suffix of the variant's name
+	System.Numerics.Vector3? envHere;
+	string variantSuffix = "";
+	readonly Dictionary<string, string> variants = new( StringComparer.Ordinal );
+	readonly Dictionary<string, bool> envFoldable = new( StringComparer.Ordinal );
+
+	// which source file a converted one came from, for files that exist in more than one place (an addon, a loose copy in the
+	// GMod folder): kept next to the converted files, so one made from the wrong copy is made again
+	Dictionary<string, string>? madeFrom;
+	string MadeFromPath => Path.Combine( assetsRoot, "materials", "mapporter_sources.txt" );
+
+	/// <summary>Whether an already converted file came from the source file GMod uses. Notes the right one if it didn't.</summary>
+	bool FromSameFile( string target, string source )
+	{
+		source = Paths.Norm( source );
+		if ( content.Sources.Where( s => s.Contains( source ) ).Take( 2 ).Count() < 2 || content.Read( source ) is not { } data ) return true;
+		if ( madeFrom is null )
+		{
+			madeFrom = new( StringComparer.Ordinal );
+			if ( File.Exists( MadeFromPath ) )
+				foreach ( var l in File.ReadAllLines( MadeFromPath ) )
+					if ( l.Split( '\t' ) is [var t, var h] ) madeFrom[t] = h;
+		}
+		var hash = System.Convert.ToHexString( System.IO.Hashing.XxHash64.Hash( data ) );
+		if ( madeFrom.TryGetValue( target, out var had ) && had == hash ) return true;
+		madeFrom[target] = hash;
+		Directory.CreateDirectory( Path.GetDirectoryName( MadeFromPath )! );
+		File.AppendAllText( MadeFromPath, $"{target}\t{hash}\n" );
+		return false;
+	}
+
+	/// <summary>Whether a material takes its shine from the nearest env_cubemap (so it looks different around the map).</summary>
+	public bool UsesEnvCubemap( string material )
+	{
+		material = Paths.Norm( material );
+		if ( envFoldable.TryGetValue( material, out var v ) ) return v;
+		var vmt = LoadVmt( material );
+		var ok = false;
+		if ( vmt is { } m && m.Kv.TryGetValue( "$envmap", out var em ) && em.Trim().Equals( "env_cubemap", StringComparison.OrdinalIgnoreCase ) )
+		{
+			bool Flag( string k ) => m.Kv.TryGetValue( k, out var fv ) && fv.Trim() is "1" or "true";
+			var alphaIsMask = Flag( "$selfillum" ) || Flag( "$basealphaenvmapmask" );
+			ok = m.Shader is not ("unlitgeneric" or "unlittwotexture" or "sprite" or "spritecard" or "monitorscreen" or "water" or "worldvertextransition" or "lightmapped_4wayblend")
+				&& !(Flag( "$alphatest" ) && !alphaIsMask) && !(Flag( "$translucent" ) && !alphaIsMask) && m.Shader != "refract";
+		}
+		return envFoldable[material] = ok;
+	}
+
+	/// <summary>Rounds a cubemap colour so nearby cubemaps share one texture, keeping its hue: brightness in 10% steps,
+	/// each channel's share of the brightest in 5% steps (rounding each channel on its own turns dim grey-blue into cyan).</summary>
+	public static System.Numerics.Vector3 QuantizeEnv( System.Numerics.Vector3 env )
+	{
+		var m = MathF.Max( env.X, MathF.Max( env.Y, env.Z ) );
+		if ( m < 0.002f ) return System.Numerics.Vector3.Zero;
+		var mq = MathF.Pow( 1.1f, MathF.Round( MathF.Log( m ) / MathF.Log( 1.1f ) ) );
+		float R( float c ) => MathF.Round( Math.Clamp( c / m, 0, 1 ) * 20 ) / 20 * mq;
+		return new( R( env.X ), R( env.Y ), R( env.Z ) );
+	}
+
+	public static string EnvKey( System.Numerics.Vector3 q ) => $"{q.X:0.####}_{q.Y:0.####}_{q.Z:0.####}".Replace( '.', 'p' ).Replace( '-', 'm' );
+
+	/// <summary>Source picks the env_cubemap nearest the model: a copy of the material that reflects that one's colour.</summary>
+	public string GetWithEnv( string material, System.Numerics.Vector3 env, string key )
+	{
+		material = Paths.Norm( material );
+		var id = material + "|" + key;
+		if ( variants.TryGetValue( id, out var path ) ) return path;
+		envHere = env; variantSuffix = "_cm" + key;
+		try { path = Convert( material ); }
+		finally { envHere = null; variantSuffix = ""; }
+		return variants[id] = path;
+	}
+
+	static readonly Dictionary<string, string> ToolMaterials = new()
+	{
+		["tools/toolsnodraw"] = "materials/tools/toolsnodraw.vmat",
+		["tools/toolsskybox"] = "materials/tools/toolsskybox.vmat",
+		["tools/toolsskybox2d"] = "materials/tools/toolsskybox.vmat",
+		["tools/toolsclip"] = "materials/tools/toolsclip.vmat",
+		["tools/toolsplayerclip"] = "materials/tools/toolsplayerclip.vmat",
+		["tools/toolsnpcclip"] = "materials/tools/toolsnpcclip.vmat",
+		["tools/toolstrigger"] = "materials/tools/toolstrigger.vmat",
+		["tools/toolsinvisible"] = "materials/tools/toolsinvisible.vmat",
+		["tools/toolsinvisibleladder"] = "materials/tools/toolsinvisibleladder.vmat",
+		["tools/toolsblocklight"] = "materials/tools/toolsblocklight.vmat",
+		["tools/toolsblockbullets"] = "materials/tools/toolsblockbullets.vmat",
+		["tools/toolsblock_los"] = "materials/tools/toolsblock_los.vmat",
+		["tools/toolsoccluder"] = "materials/tools/toolsoccluder.vmat",
+		["tools/toolsareaportal"] = "materials/tools/toolsnodraw.vmat",
+		["tools/toolsskip"] = "materials/tools/toolsskip.vmat",
+		["tools/toolshint"] = "materials/tools/toolsskip.vmat",
+		["tools/toolsfog"] = "materials/tools/toolsfog.vmat",
+	};
+
+	readonly Dictionary<string, bool> seeThrough = new( StringComparer.Ordinal );
+
+	/// <summary>True when a converted .vmat lets light through (translucent, alpha tested or additive).</summary>
+	public bool IsSeeThrough( string vmat )
+	{
+		if ( seeThrough.TryGetValue( vmat, out var v ) ) return v;
+		var path = Path.Combine( assetsRoot, vmat );
+		var text = File.Exists( path ) ? File.ReadAllText( path ) : "";
+		return seeThrough[vmat] = text.Contains( "F_TRANSLUCENT" ) || text.Contains( "F_ALPHA_TEST" ) || text.Contains( "F_ADDITIVE_BLEND" ) || text.Contains( "g_flOpacityScale" );
+	}
+
+	public static bool IsSkippedFace( string material ) => material is "tools/toolshint" or "tools/toolsskip" or "tools/toolsareaportal" or "tools/toolsoccluder" or "tools/toolsorigin";
+
+	/// <summary>The .vmat path (project-relative) for a source material, converting it on first use.</summary>
+	public string Get( string material )
+	{
+		material = Paths.Norm( material );
+		if ( done.TryGetValue( material, out var path ) ) return path;
+		path = Convert( material );
+		done[material] = path;
+		return path;
+	}
+
+	(string Shader, Dictionary<string, string> Kv)? LoadVmt( string material, int depth = 0 )
+	{
+		var file = Paths.WithExt( "materials/" + material, ".vmt" );
+		var data = content.Read( file );
+		if ( data is null )
+		{
+			// cubemap-patched copies vbsp makes: maps/<map>/<material>_x_y_z
+			var m = Regex.Match( material, @"^maps/[^/]+/(.*?)(_-?\d+_-?\d+_-?\d+)?$" );
+			if ( m.Success && depth < 4 ) return LoadVmt( m.Groups[1].Value, depth + 1 );
+			return null;
+		}
+		var (shader, kv) = Scanner.ParseVmt( Encoding.UTF8.GetString( data ) );
+		if ( shader == "patch" && kv.TryGetValue( "include", out var inc ) && depth < 4 )
+		{
+			var baseMat = Regex.Replace( Paths.Norm( inc ), @"^materials/", "" );
+			baseMat = Regex.Replace( baseMat, @"\.vmt$", "" );
+			var b = LoadVmt( baseMat, depth + 1 );
+			if ( b is null ) return null;
+			var merged = new Dictionary<string, string>( b.Value.Kv, StringComparer.OrdinalIgnoreCase );
+			foreach ( var (k, v) in kv ) if ( k != "include" ) merged[k] = v;
+			return (b.Value.Shader, merged);
+		}
+		return (shader, kv);
+	}
+
+	string Convert( string material )
+	{
+		if ( ToolMaterials.TryGetValue( material, out var tool ) ) return tool;
+		// Source draws tools/toolsblack as a solid unlit black surface; s&box's tool material of that name isn't drawn in game
+		if ( material == "tools/toolsblack" )
+		{
+			const string blackVmat = "materials/mapporter/toolsblack.vmat";
+			var bp = Path.Combine( assetsRoot, blackVmat );
+			if ( !File.Exists( bp ) )
+			{
+				Directory.CreateDirectory( Path.GetDirectoryName( bp )! );
+				File.WriteAllText( bp, "// MapPorter: Source's tools/toolsblack, a solid black surface\nLayer0\n{\n\tshader \"standard.vfx\"\n\tTextureColor \"[0.000000 0.000000 0.000000 1.000000]\"\n\tTextureRoughness \"[1.000000 1.000000 1.000000 0.000000]\"\n\tTextureMetalness \"[0.000000 0.000000 0.000000 0.000000]\"\n}\n" );
+			}
+			return blackVmat;
+		}
+		var target = $"materials/{material}{variantSuffix}.vmat";
+		var vmt = LoadVmt( material );
+		if ( vmt is null )
+		{
+			Problems.Add( $"material not found: {material}" );
+			return "materials/dev/reflectivity_50.vmat";
+		}
+		var (shader, kv) = vmt.Value;
+		if ( kv.TryGetValue( "%compilenodraw", out var nd ) && nd == "1" ) return "materials/tools/toolsnodraw.vmat";
+		if ( kv.TryGetValue( "%compileclip", out var cl ) && cl == "1" ) return "materials/tools/toolsclip.vmat";
+		if ( kv.TryGetValue( "%compilesky", out var sk ) && sk == "1" ) return "materials/tools/toolsskybox.vmat";
+
+		var outPath = Path.Combine( assetsRoot, target );
+		const string Marker = "// Converted from Source material by MapPorter (materials v14)";
+		// v12 only changed $additive materials (they now also declare F_TRANSLUCENT), so v11 files of other materials still stand
+		var additiveMat = kv.TryGetValue( "$additive", out var addv ) && addv.Trim() is not ("" or "0");
+		var firstLine = File.Exists( outPath ) ? File.ReadLines( outPath ).FirstOrDefault() : null;
+		if ( firstLine == Marker && FromSameFile( target, $"materials/{material}.vmt" ) ) return target; // converted by an earlier map
+		var sb = new StringBuilder();
+		sb.AppendLine( Marker );
+		sb.AppendLine( $"// source: materials/{material}.vmt ({shader})" );
+		sb.AppendLine( "Layer0" );
+		sb.AppendLine( "{" );
+
+		bool Flag( string k ) => kv.TryGetValue( k, out var v ) && v.Trim() is "1" or "true";
+		string? Tex( string key, string suffix, bool normal = false, bool alphaAsMask = false )
+		{
+			if ( !kv.TryGetValue( key, out var src ) || src.Length == 0 ) return null;
+			return Texture( src, suffix, normal, alphaAsMask );
+		}
+
+		var isBlend = shader is "worldvertextransition" or "lightmapped_4wayblend" || kv.ContainsKey( "$basetexture2" ) && shader == "lightmappedgeneric";
+		if ( isBlend && kv.ContainsKey( "$basetexture2" ) )
+		{
+			sb.AppendLine( "\tshader \"blendable.vfx\"" );
+			sb.AppendLine( "\tF_MULTIBLEND 1" );
+			Line( sb, "TextureColorA", Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
+			if ( Tex( "$bumpmap", "", true ) is { } na ) Line( sb, "TextureNormalA", na );
+			Line( sb, "TextureColorB", Tex( "$basetexture2", "" ) ?? "materials/default/default_color.tga" );
+			if ( Tex( "$bumpmap2", "", true ) is { } nb ) Line( sb, "TextureNormalB", nb );
+			Line( sb, "g_flBlendSoftnessB", "0.5" );
+		}
+		else if ( shader is "unlitgeneric" or "unlittwotexture" or "sprite" or "spritecard" or "monitorscreen" )
+		{
+			// s&box's unlit shader is for screen-space UI: in the world an unlit surface is a fully self-lit standard one
+			// (the colour stays the albedo, so an entity's render colour still tints it)
+			sb.AppendLine( "\tshader \"standard.vfx\"" );
+			Line( sb, "TextureColor", Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
+			if ( Flag( "$translucent" ) || Flag( "$additive" ) || Flag( "$alphatest" ) )
+			{
+				// s&box only sorts a material as see-through (out of the opaque and depth passes) when it declares F_TRANSLUCENT:
+				// additive alone is drawn as opaque and hides everything behind it
+				sb.AppendLine( "\tF_TRANSLUCENT 1" );
+				if ( Flag( "$additive" ) ) sb.AppendLine( "\tF_ADDITIVE_BLEND 1" );
+				if ( Tex( "$basetexture", "_trans", alphaAsMask: true ) is { } tr ) Line( sb, "TextureTranslucency", tr );
+			}
+			if ( Flag( "$nocull" ) ) sb.AppendLine( "\tF_RENDER_BACKFACES 1" );
+			sb.AppendLine( "\tF_SELF_ILLUM 1" );
+			Line( sb, "TextureSelfIllumMask", "[1.000000 1.000000 1.000000 0.000000]" );
+			Line( sb, "g_flSelfIllumAlbedoFactor", "1" );
+			Line( sb, "TextureRoughness", "[1.000000 1.000000 1.000000 0.000000]" );
+			Line( sb, "TextureMetalness", "[0.000000 0.000000 0.000000 0.000000]" );
+		}
+		else if ( shader is "water" )
+		{
+			// s&box has no Source-style water shader on meshes: a dark, glossy, translucent surface stands in (phase 4: real water)
+			sb.AppendLine( "\tshader \"standard.vfx\"" );
+			sb.AppendLine( "\tF_TRANSLUCENT 1" );
+			Line( sb, "TextureColor", "materials/default/default_color.tga" );
+			if ( Tex( "$normalmap", "", true ) is { } wn ) Line( sb, "TextureNormal", wn );
+			var fog = kv.GetValueOrDefault( "$fogcolor", "{40 60 70}" );
+			Line( sb, "g_vColorTint", ColorVec( fog ) );
+			Line( sb, "g_flOpacityScale", "0.6" );
+		}
+		else
+		{
+			sb.AppendLine( "\tshader \"standard.vfx\"" );
+			var selfIllum = Flag( "$selfillum" );
+			// as in Source: when the base texture's alpha is a self-illumination or envmap mask it is not opacity
+			var alphaIsMask = selfIllum || Flag( "$basealphaenvmapmask" );
+			var alphaTest = Flag( "$alphatest" ) && !alphaIsMask;
+			var translucent = (Flag( "$translucent" ) && !alphaIsMask) || shader == "refract";
+			// Source's $additive blends ONE,ONE (SRC_ALPHA,ONE when the base texture has alpha). s&box only sorts a material as
+			// see-through, out of the opaque and depth passes, when it declares F_TRANSLUCENT: additive alone draws as opaque
+			var additive = Flag( "$additive" ) && !alphaTest;
+			var translucentFeature = translucent || additive;
+			if ( alphaTest ) { sb.AppendLine( "\tF_ALPHA_TEST 1" ); Line( sb, "g_flAlphaTestReference", kv.GetValueOrDefault( "$alphatestreference", "0.5" ) ); }
+			else if ( translucentFeature ) sb.AppendLine( "\tF_TRANSLUCENT 1" );
+			if ( additive ) sb.AppendLine( "\tF_ADDITIVE_BLEND 1" );
+			if ( Flag( "$nocull" ) ) sb.AppendLine( "\tF_RENDER_BACKFACES 1" );
+			// Source adds the env_cubemap reflection on top of the lit surface, unlit: base x lightmap + cubemap x $envmaptint
+			// x mask. That is s&box's self-illumination with no albedo factor: the reflection (at the nearest cubemap's average
+			// colour) becomes the self-illum texture. A material that already self-illuminates gets it folded into its colour.
+			var envRefl = !alphaTest && !translucent && kv.ContainsKey( "$envmap" ) ? EnvTexture( shader, kv, !selfIllum ) : null;
+			Line( sb, "TextureColor", (selfIllum ? envRefl : null) ?? Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
+			if ( envRefl is not null && !selfIllum )
+			{
+				sb.AppendLine( "\tF_SELF_ILLUM 1" );
+				Line( sb, "TextureSelfIllumMask", envRefl );
+				Line( sb, "g_flSelfIllumAlbedoFactor", "0" );
+			}
+			if ( (Tex( "$bumpmap", "", true ) ?? Tex( "$normalmap", "", true )) is { } n ) Line( sb, "TextureNormal", n );
+			// s&box takes opacity from a separate translucency texture, not the color alpha
+			if ( (alphaTest || translucentFeature) && Tex( "$basetexture", "_trans", alphaAsMask: true ) is { } trans ) Line( sb, "TextureTranslucency", trans );
+			if ( selfIllum )
+			{
+				sb.AppendLine( "\tF_SELF_ILLUM 1" );
+				Line( sb, "TextureSelfIllumMask", Tex( "$selfillummask", "" ) ?? Tex( "$basetexture", "_selfillum", alphaAsMask: true ) ?? "materials/default/default_color.tga" );
+			}
+			// Source detail textures: mod2x ($detailblendmode 0) matches s&box's Mod2X detail mode
+			// off for now: materials with s&box's detail feature drew nothing in the editor (gm_vexten test)
+			if ( DetailTextures && kv.TryGetValue( "$detail", out _ ) && kv.GetValueOrDefault( "$detailblendmode", "0" ).Trim() == "0" && Tex( "$detail", "" ) is { } det )
+			{
+				sb.AppendLine( "\tF_DETAIL_TEXTURE 1" );
+				Line( sb, "TextureDetail", det );
+				var ds = float.TryParse( kv.GetValueOrDefault( "$detailscale", "4" ), NumberStyles.Float, CultureInfo.InvariantCulture, out var dsv ) ? dsv : 4;
+				var df = float.TryParse( kv.GetValueOrDefault( "$detailblendfactor", "1" ), NumberStyles.Float, CultureInfo.InvariantCulture, out var dfv ) ? dfv : 1;
+				Line( sb, "g_vDetailTexCoordScale", string.Create( CultureInfo.InvariantCulture, $"[{ds:0.######} {ds:0.######}]" ) );
+				Line( sb, "g_flDetailBlendFactor", df.ToString( "0.###", CultureInfo.InvariantCulture ) );
+			}
+			// Source has no roughness: shiny ($envmap) materials get a smoother surface than matte ones
+			var shiny = kv.ContainsKey( "$envmap" );
+			Line( sb, "TextureRoughness", shiny ? "[0.350000 0.350000 0.350000 0.000000]" : "[0.850000 0.850000 0.850000 0.000000]" );
+			if ( kv.TryGetValue( "$color", out var col ) || kv.TryGetValue( "$color2", out col ) ) Line( sb, "g_vColorTint", ColorVec( col ) );
+			if ( kv.TryGetValue( "$alpha", out var a ) && float.TryParse( a, CultureInfo.InvariantCulture, out var av ) && av < 1 )
+			{
+				if ( !translucentFeature ) sb.AppendLine( "\tF_TRANSLUCENT 1" );
+				Line( sb, "g_flOpacityScale", av.ToString( "0.###", CultureInfo.InvariantCulture ) );
+			}
+		}
+		sb.AppendLine( "}" );
+		Directory.CreateDirectory( Path.GetDirectoryName( outPath )! );
+		File.WriteAllText( outPath, sb.ToString() );
+		MaterialsWritten++;
+		return target;
+	}
+
+	static void Line( StringBuilder sb, string key, string value ) => sb.AppendLine( $"\t{key} \"{value}\"" );
+
+	static string ColorVec( string s )
+	{
+		var nums = Regex.Matches( s, @"-?\d*\.?\d+" ).Select( m => float.Parse( m.Value, CultureInfo.InvariantCulture ) ).ToList();
+		while ( nums.Count < 3 ) nums.Add( 1 );
+		var scale = s.Contains( '{' ) ? 1 / 255f : 1;
+		return string.Create( CultureInfo.InvariantCulture, $"[{nums[0] * scale:0.000000} {nums[1] * scale:0.000000} {nums[2] * scale:0.000000} 0.000000]" );
+	}
+
+	static float ToLinear( byte c ) => MathF.Pow( c / 255f, 2.2f );
+	static byte ToGamma( float v ) => (byte)Math.Clamp( MathF.Round( MathF.Pow( Math.Clamp( v, 0, 1 ), 1 / 2.2f ) * 255 ), 0, 255 );
+
+	Vtf.Image? LoadVtf( string source )
+	{
+		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( source ), @"^materials/", "" ), ".vtf" );
+		var data = content.Read( vtf );
+		if ( data is null ) return null;
+		try { return Vtf.Decode( data ); }
+		catch ( Exception e ) when ( e is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentException ) { return null; }
+	}
+
+	/// <summary>Source's cubemap reflection, $envmaptint x mask x environment: on its own (reflectionOnly, for the
+	/// self-illum texture) or added to the base texture.</summary>
+	string? EnvTexture( string shader, Dictionary<string, string> kv, bool reflectionOnly )
+	{
+		if ( !kv.TryGetValue( "$basetexture", out var bsrc ) || bsrc.Length == 0 ) return null;
+		var tint = new System.Numerics.Vector3( 1 );
+		if ( kv.TryGetValue( "$envmaptint", out var ts ) )
+		{
+			var nums = Regex.Matches( ts, @"-?\d*\.?\d+" ).Select( m => float.Parse( m.Value, CultureInfo.InvariantCulture ) ).ToList();
+			if ( nums.Count == 1 ) tint = new( nums[0] );
+			else if ( nums.Count >= 3 ) tint = new( nums[0], nums[1], nums[2] );
+			if ( ts.Contains( '{' ) ) tint /= 255f;
+		}
+		// the engine takes a model material's tint as a gamma colour (SetEnvMapTintPixelShaderDynamicStateGammaToLinear in
+		// VertexLitGeneric: 0.3 reflects 7%), a brush material's as it is (LightmappedGeneric)
+		if ( shader.StartsWith( "vertexlit" ) )
+		{
+			static float Lin( float v ) => v > 1 ? v : MathF.Pow( MathF.Max( 0, v ), 2.2f );
+			tint = new( Lin( tint.X ), Lin( tint.Y ), Lin( tint.Z ) );
+		}
+		if ( tint.X + tint.Y + tint.Z <= 0.0005f ) return null;
+		float Num( string k, float d ) => kv.TryGetValue( k, out var v ) && float.TryParse( v.Trim().Trim( '[', ']' ), NumberStyles.Float, CultureInfo.InvariantCulture, out var f ) ? f : d;
+		var contrast = Num( "$envmapcontrast", 0 ); var saturation = Num( "$envmapsaturation", 1 );
+		var stem = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( bsrc ), @"^materials/", "" ), ".vtf" )[..^4];
+		var key = string.Create( CultureInfo.InvariantCulture, $"{tint.X:0.####}_{tint.Y:0.####}_{tint.Z:0.####}{(contrast != 0 ? $"_c{contrast:0.##}" : "")}{(saturation != 1 ? $"_s{saturation:0.##}" : "")}" ).Replace( '.', 'p' );
+		var maskMode = Flag( "$basealphaenvmapmask" ) ? "a" : Flag( "$normalmapalphaenvmapmask" ) ? "n" : kv.ContainsKey( "$envmapmask" ) ? "m" : "1";
+		// a named cubemap texture reflects its own average; "env_cubemap" reflects the nearest one's (or the map's)
+		var env = envHere ?? EnvAverage;
+		if ( kv.TryGetValue( "$envmap", out var em ) && !em.Trim().Equals( "env_cubemap", StringComparison.OrdinalIgnoreCase ) && content.Read( Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( em ), @"^materials/", "" ), ".vtf" ) ) is { } edata && Vtf.CubeAverage( edata ) is { } eavg )
+			env = eavg;
+		// in steps of 0.05: nearby cubemaps of a room share one texture
+		env = QuantizeEnv( env );
+		var envKey = EnvKey( env );
+		var outRel = $"{stem}_{(reflectionOnly ? "refl" : "env")}{maskMode}_l{key}_e{envKey}.tga";
+		var outPath = Path.Combine( assetsRoot, outRel );
+		if ( FromSameFile( outRel, stem + ".vtf" ) && File.Exists( outPath ) ) return outRel;
+		var img = LoadVtf( bsrc );
+		if ( img is null ) return null;
+		Vtf.Image? mask = maskMode switch
+		{
+			"n" => kv.TryGetValue( "$bumpmap", out var bm ) ? LoadVtf( bm ) : null,
+			"m" => LoadVtf( kv["$envmapmask"] ),
+			_ => null,
+		};
+		if ( maskMode is "n" or "m" && mask is null ) maskMode = "1";
+		var add = tint * env;
+		var rgba = (byte[])img.Rgba.Clone();
+		for ( var y = 0; y < img.Height; y++ )
+			for ( var x = 0; x < img.Width; x++ )
+			{
+				var i = (y * img.Width + x) * 4;
+				float m = 1;
+				if ( maskMode == "a" ) m = img.HasAlpha ? img.Rgba[i + 3] / 255f : 1;
+				else if ( mask is not null )
+				{
+					var mi = ((y * mask.Height / img.Height) * mask.Width + x * mask.Width / img.Width) * 4;
+					m = maskMode == "n" ? mask.Rgba[mi + 3] / 255f : mask.Rgba[mi] / 255f;
+				}
+				var b = reflectionOnly ? System.Numerics.Vector3.Zero : new System.Numerics.Vector3( ToLinear( img.Rgba[i] ), ToLinear( img.Rgba[i + 1] ), ToLinear( img.Rgba[i + 2] ) );
+				// as in the pixel shader: contrast blends towards the square, saturation away from grey
+				var spec = add * m;
+				if ( contrast != 0 ) spec = System.Numerics.Vector3.Lerp( spec, spec * spec, contrast );
+				if ( saturation != 1 ) spec = System.Numerics.Vector3.Lerp( new( System.Numerics.Vector3.Dot( spec, new( 0.299f, 0.587f, 0.114f ) ) ), spec, saturation );
+				rgba[i] = ToGamma( b.X + spec.X );
+				rgba[i + 1] = ToGamma( b.Y + spec.Y );
+				rgba[i + 2] = ToGamma( b.Z + spec.Z );
+				rgba[i + 3] = 255;
+			}
+		Directory.CreateDirectory( Path.GetDirectoryName( outPath )! );
+		Vtf.WriteTga( outPath, img.Width, img.Height, rgba, false );
+		TexturesWritten++;
+		return outRel;
+
+		bool Flag( string k ) => kv.TryGetValue( k, out var v ) && v.Trim() is "1" or "true";
+	}
+
+	readonly Dictionary<string, (string Png, int W, int H)?> sprites = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>A sprite's (env_sprite, beams) texture as a PNG s&box loads directly, with the frame size in pixels.
+	/// Additive sprites keep full alpha: like Source, their black is what makes them see-through.</summary>
+	public (string Png, int W, int H)? SpriteTexture( string? model, bool additive )
+	{
+		if ( string.IsNullOrWhiteSpace( model ) ) return null;
+		var mat = Regex.Replace( Paths.Norm( model ), @"^materials/", "" );
+		mat = Regex.Replace( mat, @"\.(vmt|spr)$", "", RegexOptions.IgnoreCase );
+		var key = mat + (additive ? "|a" : "");
+		if ( sprites.TryGetValue( key, out var have ) ) return have;
+		(string, int, int)? result = null;
+		var vmt = LoadVmt( mat );
+		var src = vmt is { } v && v.Kv.TryGetValue( "$basetexture", out var bt ) && bt.Length > 0 ? bt : mat;
+		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( src ), @"^materials/", "" ), ".vtf" );
+		var data = content.Read( vtf );
+		if ( data is null ) Problems.Add( $"sprite texture not found: {vtf}" );
+		else
+		{
+			try
+			{
+				var img = Vtf.Decode( data );
+				var rgba = img.Rgba;
+				if ( additive || !img.HasAlpha )
+				{
+					rgba = (byte[])rgba.Clone();
+					for ( var i = 3; i < rgba.Length; i += 4 ) rgba[i] = 255;
+				}
+				var outRel = $"{vtf[..^4]}_sprite{(additive ? "_add" : "")}.png";
+				var outPath = Path.Combine( assetsRoot, outRel );
+				Directory.CreateDirectory( Path.GetDirectoryName( outPath )! );
+				LightmapWriter.WritePngRgba( outPath, img.Width, img.Height, rgba );
+				TexturesWritten++;
+				result = (outRel, img.Width, img.Height);
+			}
+			catch ( Exception e ) when ( e is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentException )
+			{
+				Problems.Add( $"sprite texture {vtf}: {e.Message}" );
+			}
+		}
+		sprites[key] = result;
+		return result;
+	}
+
+	/// <summary>Writes a VTF as .tga under the project's Assets, returns its project path (or null when missing).</summary>
+	string? Texture( string source, string suffix, bool normal, bool alphaAsMask )
+	{
+		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( source ), @"^materials/", "" ), ".vtf" );
+		var stem = vtf[..^4];
+		var outRel = $"{stem}{suffix}.tga";
+		var outPath = Path.Combine( assetsRoot, outRel );
+		if ( FromSameFile( outRel, vtf ) && File.Exists( outPath ) ) return outRel;
+		var data = content.Read( vtf );
+		if ( data is null ) { Problems.Add( $"texture not found: {vtf}" ); return null; }
+		try
+		{
+			var img = Vtf.Decode( data );
+			var rgba = img.Rgba;
+			if ( alphaAsMask )
+			{
+				if ( !img.HasAlpha ) return null;
+				rgba = (byte[])rgba.Clone();
+				for ( var i = 0; i < rgba.Length; i += 4 ) { var a = rgba[i + 3]; rgba[i] = rgba[i + 1] = rgba[i + 2] = a; rgba[i + 3] = 255; }
+			}
+			else if ( normal && FlipNormalGreen )
+			{
+				rgba = (byte[])rgba.Clone();
+				for ( var i = 0; i < rgba.Length; i += 4 ) { rgba[i + 1] = (byte)(255 - rgba[i + 1]); rgba[i + 3] = 255; }
+			}
+			Vtf.WriteTga( outPath, img.Width, img.Height, rgba, !normal && !alphaAsMask && img.HasAlpha );
+			TexturesWritten++;
+			return outRel;
+		}
+		catch ( Exception e ) when ( e is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentException )
+		{
+			Problems.Add( $"texture {vtf}: {e.Message}" );
+			return null;
+		}
+	}
+
+	/// <summary>The six faces of a Source 2D skybox, stitched into one panorama (what s&box's sky shader takes).</summary>
+	public string? Sky( string skyName )
+	{
+		var names = new[] { "rt", "bk", "lf", "ft", "up", "dn" };
+		var faces = new SkyStitcher.Face[6];
+		for ( var i = 0; i < 6; i++ )
+		{
+			var vmt = LoadVmt( $"skybox/{skyName}{names[i]}" );
+			var src = vmt?.Kv.GetValueOrDefault( "$basetexture" ) ?? $"skybox/{skyName}{names[i]}";
+			var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( src ), @"^materials/", "" ), ".vtf" );
+			var data = content.Read( vtf );
+			if ( data is null ) { Problems.Add( $"sky face not found: {vtf}" ); return null; }
+			try { faces[i] = new SkyStitcher.Face( Vtf.Decode( data ), SkyStitcher.ParseTransform( vmt?.Kv.GetValueOrDefault( "$basetexturetransform" ) ) ); }
+			catch ( Exception e ) when ( e is InvalidDataException or NotSupportedException ) { Problems.Add( $"sky face {vtf}: {e.Message}" ); return null; }
+		}
+		var sky = SkyStitcher.Stitch( faces, out var how );
+		var texRel = $"materials/skybox/{skyName}_panorama.tga";
+		Vtf.WriteTga( Path.Combine( assetsRoot, texRel ), sky.Width, sky.Height, sky.Rgba, false );
+		var target = $"materials/skybox/{skyName}.vmat";
+		var sb = new StringBuilder();
+		sb.AppendLine( $"// Converted Source skybox by MapPorter ({how})" );
+		sb.AppendLine( "Layer0" );
+		sb.AppendLine( "{" );
+		sb.AppendLine( "\tshader \"sky.vfx\"" );
+		sb.AppendLine( "\tF_TEXTURE_FORMAT2 1" );
+		Line( sb, "SkyTexture", texRel );
+		sb.AppendLine( "}" );
+		var outPath = Path.Combine( assetsRoot, target );
+		Directory.CreateDirectory( Path.GetDirectoryName( outPath )! );
+		File.WriteAllText( outPath, sb.ToString() );
+		return target;
+	}
+}

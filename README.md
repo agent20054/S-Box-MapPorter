@@ -1,0 +1,33 @@
+# MapPorter: GMod maps as native s&box maps
+
+Converts a GMod `.bsp` into real s&box assets in your project: scene, meshes, materials, models, sounds, doors and
+buttons, and GMod's own baked lighting. Players don't need GMod.
+
+## Use
+
+Double-click `MapPorter.exe` (or drag a `.bsp`, or a folder containing `maps/`, onto it), then pick:
+
+1. **Convert** to a native s&box map.
+2. **Scan only**: list every material, texture, model and sound the map needs, and which are missing.
+
+The first time you convert a map, open its scene in s&box once and let it load, then convert it again. s&box saves its
+lightmap layout when the map opens, and the lighting looks patchy until MapPorter has used it.
+
+Command line:
+
+    MapPorter.exe bake|scan <bsp or folder> --project "<s&box project>" [--gmod "<GarrysMod>"] [--sbox "<s&box>"]
+        [--workshop "<steamapps/workshop/content/4000>"] [--cache <folder>] [--content <extra folder>]
+        [--color-correction] [--reindex] [--out report.txt]
+
+- `--color-correction` applies the map's colour correction, as GMod does with that video setting on. It is off by default.
+- `--reindex` re-reads your GMod files after you add or remove content.
+
+## Folders
+
+- `_cache`: workshop content it has already unpacked. Keep it, it saves time.
+- `_test`: older versions.
+- `src`: the C# (.NET 8) source. `DESIGN.md` explains how each part works and why.
+
+Build the exe with:
+
+    dotnet publish src -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:PublishTrimmed=true -p:EnableCompressionInSingleFile=true

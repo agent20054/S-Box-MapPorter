@@ -183,6 +183,15 @@ static class Baker
 		var sounds = new SoundConverter( scan, assets, w ) { MapName = scan.Bsp.Name };
 		var propCount = 0;
 		var ents = bsp.Entities();
+		// lua_run entities: the inputs their code sends become ordinary outputs
+		string? Lua( string file )
+		{
+			var rel = Paths.Norm( "lua/" + file );
+			var beside = Path.GetFullPath( Path.Combine( Path.GetDirectoryName( Path.GetFullPath( bsp.Path ) ) ?? ".", "..", rel ) );
+			if ( File.Exists( beside ) ) return File.ReadAllText( beside );
+			return scan.Read( rel ) is { } d ? Encoding.UTF8.GetString( d ) : null;
+		}
+		var luaInputs = LuaInputs.Resolve( ents, Lua );
 		var roots = new JsonArray();
 		WriteRuntimeCode( projectRoot, w );
 		var gmLight = opt.GmodLighting ? new GmodLighting( bsp, world ) : null;
@@ -452,6 +461,12 @@ static class Baker
 		var decalsGo = GameObject( "Decals", Vector3.Zero, Quaternion.Identity );
 		var decalCount = 0;
 		var skipped = new SortedDictionary<string, int>();
+		var handled = 0; // entities whose work is done elsewhere, or that s&box has no use for
+		var ropesGo = GameObject( "Ropes", Vector3.Zero, Quaternion.Identity );
+		var effectsGo = GameObject( "Effects", Vector3.Zero, Quaternion.Identity );
+		var ropes = new List<(Vector3 Start, Vector3 End, float Slack, int Type, float Width, string Material, float TextureScale, bool Dangling)>();
+		ParticleSystems? particles = null; var particleCount = 0; var effectNotes = new SortedSet<string>( StringComparer.Ordinal );
+		(string Name, string Top, string Bottom)? paintedSky = null;
 		var spawnClasses = new HashSet<string> { "info_player_start", "info_player_deathmatch", "info_player_combine", "info_player_rebel", "info_player_counterterrorist", "info_player_terrorist", "info_player_teamspawn" };
 		string? skyName = null;
 		// props that outputs animate (SetAnimation...), and the sequence names they ask for
@@ -517,6 +532,14 @@ static class Baker
 				JsonObject? comp = null;
 				switch ( cls )
 				{
+					case "env_shake":
+						comp = Component( "MapShake", ("TargetName", K( "targetname" ) ?? ""), ("Amplitude", PN( "amplitude", 4 )), ("Frequency", PN( "frequency", 40 )),
+							("Duration", PN( "duration", 1 )), ("Radius", PN( "radius", 500 )), ("Everyone", (pflags & 1) != 0), ("InAir", (pflags & 4) != 0) );
+						break;
+					case "point_message":
+						if ( PN( "developeronly", 0 ) != 0 ) { handled++; continue; }
+						comp = Component( "MapMessage", ("TargetName", K( "targetname" ) ?? ""), ("Message", K( "message" ) ?? ""), ("Radius", PN( "radius", 128 )), ("StartOn", (pflags & 1) == 0) );
+						break;
 					// named points other entities move things to
 					case "info_teleport_destination" or "info_target" or "info_landmark" or "path_corner":
 						if ( K( "targetname" ) is not { Length: > 0 } ) break;
@@ -603,8 +626,80 @@ static class Baker
 					continue;
 				}
 			}
+			if ( cls is "keyframe_rope" or "move_rope" )
+			{
+				// a rope hangs from each of these to the one its NextKey names
+				float RN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+				if ( K( "NextKey" ) is { Length: > 0 } next && originOfName.TryGetValue( next, out var ropeEnd ) && ropeEnd != origin )
+					ropes.Add( (origin, ropeEnd, RN( "Slack", 0 ), (int)RN( "Type", 0 ), RN( "Width", 2 ), K( "RopeMaterial" ) is { Length: > 0 } rm ? rm : "cable/cable", RN( "TextureScale", 1 ), RN( "Dangling", 0 ) != 0) );
+				continue;
+			}
+			if ( cls == "info_particle_system" && K( "effect_name" ) is { Length: > 0 } fxName )
+			{
+				particles ??= new ParticleSystems( scan, bsp.Name, mats.Problems );
+				if ( particles.Find( fxName ) is not { } system ) { effectNotes.Add( $"particle system '{fxName}' is not in any particle file" ); skipped[cls] = skipped.GetValueOrDefault( cls ) + 1; continue; }
+				var parts = new[] { system }.Concat( system.List( "children" ).SelectMany( c => c.Attr.GetValueOrDefault( "child" ) is ParticleSystems.Element ce ? [ce] : Array.Empty<ParticleSystems.Element>() ) );
+				var startActive = K( "start_active" ) is { } sa && sa != "0";
+				var pgo = GameObject( name, origin, FromAngles( ang.X, ang.Y, ang.Z ) );
+				var made = 0; var drawDist = 0f;
+				foreach ( var part in parts )
+				{
+					if ( ParticleSystems.Convert( part, mats, SpriteJson, Component ) is not { } fx ) { effectNotes.Add( $"particle system '{part.Name}' can't be drawn as sprites" ); continue; }
+					// boxes and offsets are along the map's axes, whichever way the entity points
+					var child = GameObject( part.Name, Vector3.Transform( fx.Offset, Quaternion.Inverse( FromAngles( ang.X, ang.Y, ang.Z ) ) ), Quaternion.Inverse( FromAngles( ang.X, ang.Y, ang.Z ) ) );
+					fx.Emitter["__enabled"] = false;
+					AddComponent( child, fx.ParticleEffect ); AddComponent( child, fx.Emitter ); AddComponent( child, fx.Sprite );
+					AddChild( pgo, child );
+					if ( made++ == 0 ) drawDist = fx.DrawDistance;
+					foreach ( var left in fx.LeftOut ) if ( left != "child systems" ) effectNotes.Add( $"particle system '{part.Name}': '{left}' left out" );
+				}
+				if ( made == 0 ) { skipped[cls] = skipped.GetValueOrDefault( cls ) + 1; continue; }
+				AddComponent( pgo, Component( "MapParticles", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", startActive), ("DrawDistance", drawDist) ) );
+				AddChild( effectsGo, pgo );
+				particleCount++;
+				continue;
+			}
+			if ( cls == "env_sun" )
+			{
+				float UN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+				Vector3 toSun;
+				if ( UN( "use_angles", 0 ) != 0 )
+				{
+					var up = UN( "pitch", 0 ); if ( up == 0 ) up = ang.X;
+					var (py, pp) = (ang.Y * MathF.PI / 180, up * MathF.PI / 180);
+					toSun = -new Vector3( MathF.Cos( pp ) * MathF.Cos( py ), MathF.Cos( pp ) * MathF.Sin( py ), MathF.Sin( pp ) );
+				}
+				else if ( K( "target" ) is { Length: > 0 } sunAt && originOfName.TryGetValue( sunAt, out var sunTo ) && sunTo != origin ) toSun = Vector3.Normalize( origin - sunTo );
+				else { handled++; continue; }
+				// two sprites: the sun, and an overlay with its own colour and size when it has them
+				var sunCol = ParseVec( K( "rendercolor" ) ?? "100 80 80" ); var sunSize = UN( "size", 16 );
+				var overCol = ParseVec( K( "overlaycolor" ) ?? "0 0 0" ); var overSize = UN( "overlaysize", -1 );
+				var sunMade = 0;
+				foreach ( var (mat, col, size) in new[] { (K( "material" ), sunCol, sunSize), (K( "overlaymaterial" ), overCol == Vector3.Zero ? sunCol : overCol, overSize < 0 ? sunSize : overSize) } )
+				{
+					if ( size <= 0 || mats.SpriteTexture( mat is { Length: > 0 } ? mat : "sprites/light_glow02_add_noz", true ) is not { } stex ) continue;
+					// the engine scales the colour so that its strongest channel is full
+					var top = MathF.Max( MathF.Max( col.X, col.Y ), MathF.Max( col.Z, 1 ) );
+					var sgo = GameObject( name, origin, Quaternion.Identity );
+					AddComponent( sgo, Component( "Sandbox.SpriteRenderer", ("Sprite", SpriteJson( stex.Png )), ("Size", "1,1"), ("Color", "0,0,0,1"), ("Additive", true), ("Billboard", "Always"),
+						("Lighting", false), ("Shadows", false), ("Opaque", false), ("FogStrength", 0) ) );
+					AddComponent( sgo, Component( "MapSun", ("TargetName", K( "targetname" ) ?? ""), ("Direction", $"{F( toSun.X )},{F( toSun.Y )},{F( toSun.Z )}"), ("Size", size),
+						("GlowColor", $"{F( col.X / top )},{F( col.Y / top )},{F( col.Z / top )},1"), ("StartOn", true) ) );
+					AddChild( effectsGo, sgo );
+					sunMade++;
+				}
+				if ( sunMade == 0 ) skipped[cls] = skipped.GetValueOrDefault( cls ) + 1;
+				continue;
+			}
+			if ( cls == "env_skypaint" )
+			{
+				paintedSky = ($"{bsp.Name}_painted", K( "topcolor" ) ?? "0.2 0.5 1.0", K( "bottomcolor" ) ?? "0.8 1.0 1.0");
+				continue;
+			}
 			if ( cls is "env_soundscape" or "env_soundscape_proxy" or "env_soundscape_triggerable" )
 			{
+				// this kind only sounds where a trigger_soundscape names it
+				if ( cls == "env_soundscape_triggerable" ) { handled++; continue; }
 				// the ambient sound of an area: s&box's soundscape trigger, the newest one entered keeps playing like Source's
 				var scapeName = K( "soundscape" );
 				if ( cls == "env_soundscape_proxy" && K( "MainSoundscapeName" ) is { Length: > 0 } main )
@@ -763,6 +858,46 @@ static class Baker
 			// brush entities: geometry now, behaviour (doors, buttons, triggers) in a later phase
 			if ( K( "model" ) is { } model && model.StartsWith( '*' ) && int.TryParse( model[1..], out var mi ) && mi > 0 && mi < world.Models.Length )
 			{
+				if ( cls == "trigger_soundscape" )
+				{
+					var by = K( "soundscape" ) ?? "";
+					var scapeEnt = ents.FirstOrDefault( x => x.TryGetValue( "targetname", out var t ) && t.Count > 0 && t[0].Equals( by, StringComparison.OrdinalIgnoreCase ) );
+					var scape = sounds.Soundscape( scapeEnt is not null && scapeEnt.TryGetValue( "soundscape", out var ss ) && ss.Count > 0 ? ss[0] : null );
+					if ( scape.Length > 0 )
+					{
+						var sm = world.Models[mi]; var smin = sm.Mins; var smax = sm.Maxs;
+						if ( IsCentered( world, mi ) ) { smin += origin; smax += origin; }
+						var sgo = GameObject( name, (smin + smax) / 2, Quaternion.Identity );
+						AddComponent( sgo, Component( "Sandbox.SoundscapeTrigger", ("Type", "Box"), ("BoxSize", V3( (smax - smin) / 2 )),
+							("Soundscape", new JsonObject { ["Path"] = scape }), ("StayActiveOnExit", true), ("Volume", 1) ) );
+						AddChild( entGo, sgo );
+						soundscapes++;
+					}
+					continue;
+				}
+				if ( cls == "func_precipitation" && K( "preciptype" ) == "3" && mats.SpriteTexture( "particle/snow", false ) is { } flake )
+				{
+					// falling snow (CClient_Precipitation's snowfall particles)
+					var pm = world.Models[mi]; var pmin = pm.Mins; var pmax = pm.Maxs;
+					if ( IsCentered( world, mi ) ) { pmin += origin; pmax += origin; }
+					var sgo = GameObject( name, (pmin + pmax) / 2, Quaternion.Identity );
+					AddComponent( sgo, Component( "MapSnowfall", ("Mins", V3( pmin )), ("Maxs", V3( pmax )) ) );
+					var flakes = GameObject( "snow", Vector3.Zero, Quaternion.Identity );
+					JsonNode Between( string a, string b ) => new JsonObject { ["Type"] = "Range", ["Evaluation"] = "Seed", ["Constants"] = $"{a},{b},0,0" };
+					AddComponent( flakes, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", 500), ("Lifetime", 10),
+						("InitialVelocity", new JsonObject { ["X"] = Between( "-5", "5" ), ["Y"] = Between( "-5", "5" ), ["Z"] = Between( "-52", "-37" ) }), ("StartVelocity", 0),
+						("ApplyColor", true), ("ApplyAlpha", true), ("Alpha", 1), ("Tint", "0.588,0.686,0.784,1"), ("ApplyShape", true), ("InitialScale", 2), ("Scale", 1),
+						("Collision", true), ("CollisionRadius", 1), ("DieOnCollisionChance", 1) ) );
+					var snowEmit = Component( "Sandbox.ParticleBoxEmitter", ("Loop", true), ("Duration", 10), ("Burst", 0), ("Rate", 0), ("Size", "1,1,1") );
+					snowEmit["__enabled"] = false;
+					AddComponent( flakes, snowEmit );
+					AddComponent( flakes, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( flake.Png )), ("Scale", 1), ("Additive", false), ("Lighting", false),
+						("Shadows", false), ("Opaque", false), ("FogStrength", 1) ) );
+					AddChild( sgo, flakes );
+					AddChild( effectsGo, sgo );
+					particleCount++;
+					continue;
+				}
 				if ( cls is "trigger_multiple" or "trigger_once" or "trigger_teleport" or "trigger_hurt" )
 				{
 					// a touch volume that fires outputs, e.g. "door,Open" when someone walks up to a door
@@ -793,6 +928,7 @@ static class Baker
 					|| cls.StartsWith( "env_" )
 					|| K( "rendermode" ) == "10";
 				if ( cls is "func_areaportal" or "func_areaportalwindow" ) thresholdBoxes.Add( (world.Models[mi].Mins, world.Models[mi].Maxs, cls) );
+				if ( cls is "func_areaportal" or "func_areaportalwindow" ) { handled++; continue; }
 				if ( invisible ) { skipped[cls] = skipped.GetValueOrDefault( cls ) + 1; continue; }
 				var go = GameObject( name, origin, Quaternion.Identity, cls ); // brush entity "angles" are a move direction, not a rotation
 				// entities players walk through: func_illusionary, and func_brush set to never be solid
@@ -932,6 +1068,11 @@ static class Baker
 				propCount++;
 				continue;
 			}
+			// lua_run: covered when every output that ran it became direct inputs
+			if ( cls == "lua_run" && luaInputs > 0 && !ents.Any( x => x.Any( kv => kv.Key.StartsWith( "On", StringComparison.OrdinalIgnoreCase )
+				&& kv.Value.Any( v => v.Split( '\u001b', ',' )[0].Trim().Equals( K( "targetname" ), StringComparison.OrdinalIgnoreCase ) ) ) ) ) { handled++; continue; }
+			if ( cls is "func_areaportal" or "func_areaportalwindow" or "sky_camera" or "shadow_control" or "water_lod_control" or "env_tonemap_controller" or "info_ladder_dismount" or "info_node" or "info_node_hint" or "info_node_air"
+				or "info_node_air_hint" or "info_node_climb" or "info_node_link" or "info_node_link_controller" or "info_hint" ) { handled++; continue; }
 			skipped[cls] = skipped.GetValueOrDefault( cls ) + 1;
 		}
 		// FireUser1..4 inputs: every runtime entity carries its OnUser outputs
@@ -1088,6 +1229,50 @@ static class Baker
 		// copies of shiny models' materials for the env_cubemap each one sits by
 		foreach ( var (vmdl, groups) in envGroups ) models.SetMaterialGroups( vmdl, groups.Select( g => (g.Key, g.Value) ) );
 		if ( envGroups.Count > 0 ) w( $"  cubemap reflections: {envGroups.Count} shiny models, {envGroups.Sum( g => g.Value.Count )} cubemap copies" );
+		// leaf ambient cubes light everything else (moving props, players), in the lighting space the map's lightmaps use.
+		// A map compiled with only one of them gets the other, scaled to match its static props' own lighting.
+		var leafAmb = gmLight is { HasData: true } ? LeafAmbient.Load( bsp, world, gmLight.Hdr ) : null;
+		// the engine adds the map's compiled lights to models at run time on top of the leaf ambient (bounced light only)
+		var mlights = gmLight is { HasData: true } ? BspWorld.ReadLights( bsp, gmLight.Hdr ? 54 : 15 ) : [];
+		// a switchable light that starts off gives models nothing; it's a realtime light once the map turns it on
+		mlights = mlights.Where( l => gmLight!.OnStyles.Contains( l.Style ) ).ToArray();
+		var direct = mlights.Length > 0 ? new ModelLighting( world, mlights ) : null;
+		foreach ( var rope in ropes )
+		{
+			if ( mats.RopeTexture( rope.Material ) is not { } rtex ) { skipped["rope (material missing)"] = skipped.GetValueOrDefault( "rope (material missing)" ) + 1; continue; }
+			var pts = RopeShape.Settle( rope.Start, rope.End, rope.Slack, rope.Type, rope.Dangling );
+			var along = new float[pts.Count];
+			for ( var i = 1; i < pts.Count; i++ ) along[i] = along[i - 1] + Vector3.Distance( pts[i - 1], pts[i] );
+			// the engine lights each node by its surroundings, never brighter than full, and the Cable shader takes its share
+			var stops = new JsonArray();
+			for ( var i = 0; i < pts.Count; i += pts.Count > 4 ? 3 : 1 )
+			{
+				var cube = new Vector3[6];
+				var c = Vector3.One;
+				if ( rtex.Light <= 0 ) c = Vector3.Zero;
+				else if ( leafAmb is not null && leafAmb.Sample( pts[i], cube, 0 ) )
+				{
+					direct?.AddDirect( pts[i], cube, 0 );
+					var sum = cube.Aggregate( Vector3.Zero, ( a, b ) => a + b );
+					c = sum.LengthSquared() > 1e-10f ? Vector3.Normalize( sum ) * cube.Max( x => x.Length() ) : Vector3.Zero;
+					c = Vector3.Min( c, Vector3.One ) * rtex.Light;
+				}
+				else c *= rtex.Light;
+				string G( float v ) => F( MathF.Pow( MathF.Max( v, 0 ), 1 / 2.2f ) );
+				stops.Add( new JsonObject { ["t"] = along[^1] > 0 ? along[i] / along[^1] : 0, ["c"] = $"{G( c.X )},{G( c.Y )},{G( c.Z )},1" } );
+			}
+			var line = GameObject( "rope", rope.Start, Quaternion.Identity );
+			var points = new JsonArray();
+			foreach ( var pt in pts ) points.Add( (JsonNode)$"{F( pt.X )},{F( pt.Y )},{F( pt.Z )}" );
+			AddComponent( line, Component( "Sandbox.LineRenderer", ("UseVectorPoints", true), ("VectorPoints", points), ("Face", "Camera"), ("Additive", false), ("Opaque", !rtex.Holes),
+				("Lighting", false), ("CastShadows", false), ("FogStrength", 1), ("StartCap", "None"), ("EndCap", "None"), ("SplineInterpolation", 1),
+				("Color", new JsonObject { ["blend"] = "Linear", ["color"] = stops, ["alpha"] = new JsonArray() }),
+				("Width", new JsonObject { ["rangey"] = $"0,{F( MathF.Max( rope.Width, 0.01f ) )}", ["frames"] = new JsonArray( new JsonObject { ["x"] = 0, ["y"] = 1, ["in"] = 0, ["out"] = 0, ["mode"] = "Mirrored" }, new JsonObject { ["x"] = 1, ["y"] = 1, ["in"] = 0, ["out"] = 0, ["mode"] = "Mirrored" } ) }),
+				// Source repeats a rope's texture every (its length in pixels x TextureScale / 4) units
+				("Texturing", new JsonObject { ["Texture"] = TextureJson( rtex.Png ), ["Material"] = null, ["WorldSpace"] = true, ["UnitsPerTexture"] = MathF.Max( 1, rtex.Length * MathF.Max( rope.TextureScale, 0.01f ) / 4 ),
+					["Scale"] = 1, ["Offset"] = 0, ["Scroll"] = 0, ["FilterMode"] = "Bilinear", ["TextureAddressMode"] = "Wrap", ["Clamp"] = false }) ) );
+			AddChild( InSky( rope.Start ) ? sky3d : ropesGo, line );
+		}
 		// entities and lights in the skybox's room (its props, sprites, trains) are part of the skybox: scaled up with it
 		var skyEnts = 0;
 		foreach ( var grp in new[] { entGo, lightsGo } )
@@ -1178,14 +1363,6 @@ static class Baker
 			for ( var pi = 0; pi < propLight.Count; pi++ ) propVols.Add( ("prop_light", propCentres[pi], propLight[pi].Cube) );
 			if ( propLight.Count > 0 ) w( $"  GMod static prop lighting: {propLight.Count} of {staticProps} props" );
 			foreach ( var (m, n) in unlitProps ) w( $"    no GMod lighting: {m} x{n % 1000}" + (n >= 1000 ? " (no light file in the map)" : " (light file doesn't match the model)") );
-			// leaf ambient cubes light everything else (moving props, players), in the lighting space the map's lightmaps use.
-			// A map compiled with only one of them gets the other, scaled to match its static props' own lighting.
-			var leafAmb = gmLight is { HasData: true } ? LeafAmbient.Load( bsp, world, gmLight.Hdr ) : null;
-			// the engine adds the map's compiled lights to models at run time on top of the leaf ambient (bounced light only)
-			var mlights = gmLight is { HasData: true } ? BspWorld.ReadLights( bsp, gmLight.Hdr ? 54 : 15 ) : [];
-			// a switchable light that starts off gives models nothing; it's a realtime light once the map turns it on
-			mlights = mlights.Where( l => gmLight!.OnStyles.Contains( l.Style ) ).ToArray();
-			var direct = mlights.Length > 0 ? new ModelLighting( world, mlights ) : null;
 			if ( Environment.GetEnvironmentVariable( "MP_PROBE" ) is { Length: > 0 } probeAt )
 				foreach ( var pa in probeAt.Split( ';' ) )
 				{
@@ -1338,6 +1515,7 @@ static class Baker
 			w( $"  visibility: {portalCount} areaportals, entities drawn only where their area connects (Source's rule)" );
 		}
 		roots.Add( (JsonNode)entGo );
+		foreach ( var extra in new[] { ropesGo, effectsGo } ) if ( ((JsonArray)extra["Children"]!).Count > 0 ) roots.Add( (JsonNode)extra );
 		if ( lightmapMeshes is { Count: > 0 } )
 		{
 			// tells MapPorter where s&box put each mesh in the lightmap, once the map is opened in the editor
@@ -1348,7 +1526,7 @@ static class Baker
 
 		// ---- sky
 		var skyGo = GameObject( "2D Skybox", Vector3.Zero, Quaternion.Identity, "skybox" );
-		var skyMat = skyName is null ? null : mats.Sky( skyName );
+		var skyMat = skyName is null ? null : skyName.Equals( "painted", StringComparison.OrdinalIgnoreCase ) && paintedSky is { } ps1 ? mats.PaintedSky( ps1.Name, ParseVec( ps1.Top ), ParseVec( ps1.Bottom ) ) : mats.Sky( skyName );
 		AddComponent( skyGo, Component( "Sandbox.SkyBox2D", ("SkyMaterial", skyMat ?? "materials/skybox/skybox_day_01.vmat"), ("SkyIndirectLighting", lightmapMeshes is null), ("Tint", "1,1,1,1") ) );
 		roots.Insert( 0, (JsonNode)skyGo );
 		JsonObject? skyScene = null;
@@ -1454,6 +1632,11 @@ static class Baker
 			w( $"  {models.Problems.Distinct().Count()} model problems:" );
 			foreach ( var p in models.Problems.Distinct().Take( 40 ) ) w( "    " + p );
 		}
+		if ( ropes.Count > 0 ) w( $"  {ropes.Count} ropes" );
+		if ( particleCount > 0 ) w( $"  {particleCount} particle effects" );
+		foreach ( var note in effectNotes ) w( "    " + note );
+		if ( luaInputs > 0 ) w( $"  {luaInputs} outputs that ran Lua now send its inputs directly (without its conditions, such as admin only)" );
+		if ( handled > 0 ) w( $"  {handled} entities already covered by the rest of the conversion, or with nothing to do in s&box" );
 		if ( skipped.Count > 0 )
 		{
 			w( "  Entities not converted yet:" );
@@ -1649,7 +1832,7 @@ static class Baker
 
 	static void WriteRuntimeCode( string projectRoot, Action<string> w )
 	{
-		foreach ( var name in new[] { "MapEntities.csx", "MapLightmapProbe.csx", "MapAmbientProbes.csx", "MapColorCorrection.csx", "mapporter_color_correction.shader" } )
+		foreach ( var name in new[] { "MapEntities.csx", "MapEffects.csx", "MapLightmapProbe.csx", "MapAmbientProbes.csx", "MapColorCorrection.csx", "mapporter_color_correction.shader" } )
 		{
 			using var res = typeof( Baker ).Assembly.GetManifestResourceStream( name );
 			if ( res is null ) continue;

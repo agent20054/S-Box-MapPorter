@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -276,8 +277,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		if ( kv.TryGetValue( "%compilesky", out var sk ) && sk == "1" ) return "materials/tools/toolsskybox.vmat";
 
 		var outPath = Path.Combine( assetsRoot, target );
-		// v15 only changed materials with values for some hardware only (">=DX90" blocks, "srgb?" keys)
-		var Marker = $"// Converted from Source material by MapPorter (materials v{(kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
+		// v15 only changed materials with values for some hardware only (">=DX90" blocks, "srgb?" keys), v16 only those with
+		// $basealphaenvmapmask
+		var Marker = $"// Converted from Source material by MapPorter (materials v{(Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
 		// v12 only changed $additive materials (they now also declare F_TRANSLUCENT), so v11 files of other materials still stand
 		var additiveMat = kv.TryGetValue( "$additive", out var addv ) && addv.Trim() is not ("" or "0");
 		// still good if it's from this version, from the file GMod uses, and none of its textures has gone missing
@@ -452,7 +454,13 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		var contrast = Num( "$envmapcontrast", 0 ); var saturation = Num( "$envmapsaturation", 1 );
 		var stem = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( bsrc ), @"^materials/", "" ), ".vtf" )[..^4];
 		var key = string.Create( CultureInfo.InvariantCulture, $"{tint.X:0.####}_{tint.Y:0.####}_{tint.Z:0.####}{(contrast != 0 ? $"_c{contrast:0.##}" : "")}{(saturation != 1 ? $"_s{saturation:0.##}" : "")}" ).Replace( '.', 'p' );
-		var maskMode = Flag( "$basealphaenvmapmask" ) ? "a" : Flag( "$normalmapalphaenvmapmask" ) ? "n" : kv.ContainsKey( "$envmapmask" ) ? "m" : "1";
+		// $basealphaenvmapmask reads the mask inverted: "specularFactor *= 1.0 - baseColor.a" in both VertexLitGeneric's and
+		// LightmappedGeneric's pixel shader. The $phong shader is another one, where the alpha masks as it is.
+		var phong = Flag( "$phong" ) && shader.StartsWith( "vertexlit" );
+		var baseAlpha = Flag( "$basealphaenvmapmask" ) && !(shader.StartsWith( "vertexlit" ) && Flag( "$normalmapalphaenvmapmask" ) && kv.ContainsKey( "$bumpmap" ));
+		// "has a normal map and $basealphaenvmapmask. Must use $normalmapalphaenvmapmask to get specular": no reflection at all
+		if ( baseAlpha && !phong && shader.StartsWith( "vertexlit" ) && kv.ContainsKey( "$bumpmap" ) ) return null;
+		var maskMode = baseAlpha ? phong ? "a" : "b" : Flag( "$normalmapalphaenvmapmask" ) ? "n" : kv.ContainsKey( "$envmapmask" ) ? "m" : "1";
 		// a named cubemap texture reflects its own average; "env_cubemap" reflects the nearest one's (or the map's)
 		var env = envHere ?? EnvAverage;
 		if ( kv.TryGetValue( "$envmap", out var em ) && !em.Trim().Equals( "env_cubemap", StringComparison.OrdinalIgnoreCase ) && content.Read( Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( em ), @"^materials/", "" ), ".vtf" ) ) is { } edata && Vtf.CubeAverage( edata ) is { } eavg )
@@ -479,7 +487,8 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			{
 				var i = (y * img.Width + x) * 4;
 				float m = 1;
-				if ( maskMode == "a" ) m = img.HasAlpha ? img.Rgba[i + 3] / 255f : 1;
+				// (without an alpha channel the engine drops the flag, and with it the mask)
+				if ( maskMode is "a" or "b" ) m = !img.HasAlpha ? 1 : maskMode == "b" ? 1 - img.Rgba[i + 3] / 255f : img.Rgba[i + 3] / 255f;
 				else if ( mask is not null )
 				{
 					var mi = ((y * mask.Height / img.Height) * mask.Width + x * mask.Width / img.Width) * 4;
@@ -547,6 +556,37 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		return result;
 	}
 
+	/// <summary>True when a sprite or particle material adds its colour to what's behind it.</summary>
+	public bool IsAdditive( string material ) => LoadVmt( Regex.Replace( Regex.Replace( Paths.Norm( material ), @"^materials/", "" ), @"\.vmt$", "" ) ) is { } v
+		&& v.Kv.TryGetValue( "$additive", out var a ) && a.Trim() is not ("" or "0");
+
+	/// <summary>A rope material's texture turned a quarter, so it runs along s&box's lines as it does along Source's ropes, with
+	/// its length in pixels, how much light the Cable shader lets through ($minlight to $maxlight) and whether it has holes.</summary>
+	public (string Png, int Length, float Light, bool Holes)? RopeTexture( string material )
+	{
+		var name = Regex.Replace( Regex.Replace( Paths.Norm( material ), @"^materials/", "" ), @"\.vmt$", "" );
+		if ( LoadVmt( name ) is not { } vmt || !vmt.Kv.TryGetValue( "$basetexture", out var src ) || LoadVtf( src ) is not { } img )
+		{
+			Problems.Add( $"rope material not found: {name}" );
+			return null;
+		}
+		var holes = vmt.Kv.TryGetValue( "$alphatest", out var at ) && at.Trim() == "1";
+		float Num( string k, float d ) => vmt.Kv.TryGetValue( k, out var v ) && float.TryParse( v.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var f ) ? f : d;
+		var light = vmt.Shader.StartsWith( "cable" ) ? (Num( "$minlight", 0.1f ) + Num( "$maxlight", 0.3f )) / 2 : 1;
+		var rgba = new byte[img.Rgba.Length];
+		for ( var y = 0; y < img.Height; y++ )
+			for ( var x = 0; x < img.Width; x++ )
+			{
+				Array.Copy( img.Rgba, (y * img.Width + x) * 4, rgba, (x * img.Height + y) * 4, 4 );
+				if ( !holes ) rgba[(x * img.Height + y) * 4 + 3] = 255;
+			}
+		var outRel = $"{Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( src ), @"^materials/", "" ), ".vtf" )[..^4]}_rope.png";
+		Directory.CreateDirectory( Path.GetDirectoryName( Path.Combine( assetsRoot, outRel ) )! );
+		LightmapWriter.WritePngRgba( Path.Combine( assetsRoot, outRel ), img.Height, img.Width, rgba );
+		TexturesWritten++;
+		return (outRel, img.Height, Math.Clamp( light, 0, 1 ), holes);
+	}
+
 	/// <summary>Writes a VTF as .tga under the project's Assets, returns its project path (or null when missing).</summary>
 	string? Texture( string source, string suffix, bool normal, bool alphaAsMask )
 	{
@@ -598,7 +638,30 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			try { faces[i] = new SkyStitcher.Face( Vtf.Decode( data ), SkyStitcher.ParseTransform( vmt?.Kv.GetValueOrDefault( "$basetexturetransform" ) ) ); }
 			catch ( Exception e ) when ( e is InvalidDataException or NotSupportedException ) { Problems.Add( $"sky face {vtf}: {e.Message}" ); return null; }
 		}
-		var sky = SkyStitcher.Stitch( faces, out var how );
+		return WriteSky( skyName, SkyStitcher.Stitch( faces, out var how ), how );
+	}
+
+	/// <summary>GMod's painted sky (env_skypaint): its bottom colour at the horizon turning into its top colour, spread over the
+	/// sky box as in the sky textures the game ships for it. Its stars, dusk band and sun aren't drawn.</summary>
+	public string PaintedSky( string name, Vector3 top, Vector3 bottom )
+	{
+		const int w = 1024, h = 512;
+		var rgba = new byte[w * h * 4];
+		for ( var y = 0; y < h; y++ )
+			for ( var x = 0; x < w; x++ )
+			{
+				var lat = MathF.PI / 2 - (y + 0.5f) / h * MathF.PI; var lon = (x + 0.5f) / w * 2 * MathF.PI;
+				var side = MathF.Cos( lat ) * MathF.Max( MathF.Abs( MathF.Cos( lon ) ), MathF.Abs( MathF.Sin( lon ) ) );
+				var c = Vector3.Lerp( bottom, top, MathF.Min( 1, MathF.Abs( MathF.Sin( lat ) ) / MathF.Max( side, 1e-4f ) ) );
+				byte G( float v ) => (byte)MathF.Round( MathF.Pow( Math.Clamp( v, 0, 1 ), 1 / 2.2f ) * 255 );
+				var o = (y * w + x) * 4;
+				rgba[o] = G( c.X ); rgba[o + 1] = G( c.Y ); rgba[o + 2] = G( c.Z ); rgba[o + 3] = 255;
+			}
+		return WriteSky( name, new Vtf.Image( w, h, rgba, false, false, 0 ), "painted by env_skypaint" );
+	}
+
+	string WriteSky( string skyName, Vtf.Image sky, string how )
+	{
 		var texRel = $"materials/skybox/{skyName}_panorama.tga";
 		Vtf.WriteTga( Path.Combine( assetsRoot, texRel ), sky.Width, sky.Height, sky.Rgba, false );
 		var target = $"materials/skybox/{skyName}.vmat";

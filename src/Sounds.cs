@@ -316,10 +316,11 @@ sealed class SoundConverter( ScanResult content, string assetsRoot, Action<strin
 		if ( string.IsNullOrWhiteSpace( name ) ) return "";
 		if ( scapesDone.TryGetValue( name, out var have ) ) return have;
 		if ( scapes is null ) LoadScapes();
-		if ( !scapes!.TryGetValue( name, out var node ) ) { Problems.Add( $"soundscape '{name}' is not in any soundscape script" ); return scapesDone[name] = ""; }
+		// "Nothing" is Source's silent soundscape
+		if ( !scapes!.TryGetValue( name, out var node ) && !name.Equals( "Nothing", StringComparison.OrdinalIgnoreCase ) ) { Problems.Add( $"soundscape '{name}' is not in any soundscape script" ); return scapesDone[name] = ""; }
 		var safe = new string( name.ToLowerInvariant().Select( c => char.IsLetterOrDigit( c ) || c == '_' || c == '-' ? c : '_' ).ToArray() );
 		var loops = new System.Text.Json.Nodes.JsonArray(); var stings = new System.Text.Json.Nodes.JsonArray();
-		Collect( node, 1, loops, stings, safe, 0 );
+		if ( node is not null ) Collect( node, 1, loops, stings, safe, 0 );
 		var json = new System.Text.Json.Nodes.JsonObject { ["MasterVolume"] = Range( 1, 1 ), ["LoopedSounds"] = loops, ["StingSounds"] = stings };
 		var rel = $"sounds/mapporter/soundscapes/{safe}.sndscape";
 		var outPath = Path.Combine( assetsRoot, rel );

@@ -176,3 +176,21 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
 - v126 counted every skin of a model. Maps can pack an older copy of a model with more skins (gm_vyten's barriers have 10,
   9 of them never shipped), so the false alarms stayed. A missing material is now only reported when a skin the map places
   draws with it. Materials for other skins are still included when they exist, so `pack` keeps them.
+
+## v128 (2026-12-23): reflection masks, ropes, particles and other effects
+- `$basealphaenvmapmask` reads the base texture's alpha the other way round: Source multiplies the reflection by 1 - alpha.
+  MapPorter used alpha, so mostly opaque textures got nearly the whole reflection and looked grey and washed out. The mask
+  textures are called `_reflb_`, and only materials with this key are remade (materials v16). VertexLitGeneric with a bump map
+  ignores the base alpha, so those get no reflection.
+- `Effects.cs` holds the bake side and `sbox/MapEffects.csx` the runtime side.
+- Ropes: the client's rope simulation run until it settles, then its Catmull-Rom points, as a `LineRenderer`. They don't move
+  in the wind.
+- `info_particle_system`: reads binary DMX `.pcf` files listed in the map's or the game's manifests. Sprite systems become
+  s&box particle effects. Operators with no equivalent are listed in the report.
+- `lua_run`: `LuaInputs` follows `include`, keeps `ents.FindByName(..)` and `:Fire(..)` calls that run for the calling button, and
+  turns them into outputs. Other conditions are dropped.
+- `env_sun` is two sprites placed near the far plane in the sun's direction, so the world covers them.
+- `env_skypaint`: a gradient fitted to GMod's fallback `painted` textures, written as `<map>_painted`. The sky shader itself is
+  closed source, so stars, dusk and sun are left out.
+- `trigger_soundscape` is a box trigger with the soundscape of the `env_soundscape_triggerable` it names.
+- Entities covered elsewhere or with nothing to do in s&box are counted in one line instead of listed as unconverted.

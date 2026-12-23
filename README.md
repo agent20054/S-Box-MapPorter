@@ -167,10 +167,13 @@ Check what `pack` would put in the `.gma`:
 - **Things that work:** doors, lifts, buttons, triggers, trains, ladders, teleports and most map logic.
 - **Water:** becomes s&box's own water, so you can swim in it.
 - **Sound:** ambient sounds, door sounds and soundscapes.
+- **Effects:** glows and light beams, ropes and cables, screen shake, the sun's glow, falling snow, painted skies and particle
+  systems made of sprites.
 
-Not everything has an equivalent yet. Particle effects such as steam, sparks, embers and rain are left out, and so are NPC
-navigation points. Each conversion ends with a list called "Entities not converted yet". Lua scripts and gamemodes aren't
-converted either.
+Not everything has an equivalent yet. Steam, sparks, fire, embers, rain and wind are left out, and painted skies lose their
+stars and sunset colours. Each conversion ends with a list called "Entities not converted yet". Lua scripts and gamemodes
+aren't converted either. When a map's button runs Lua that only sends inputs to other entities, MapPorter connects the button
+to them directly, but conditions in the script, such as "admins only", are lost.
 
 ## Troubleshooting
 

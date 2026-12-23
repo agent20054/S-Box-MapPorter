@@ -188,8 +188,11 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		const string Marker = "// Converted from Source material by MapPorter (materials v14)";
 		// v12 only changed $additive materials (they now also declare F_TRANSLUCENT), so v11 files of other materials still stand
 		var additiveMat = kv.TryGetValue( "$additive", out var addv ) && addv.Trim() is not ("" or "0");
-		var firstLine = File.Exists( outPath ) ? File.ReadLines( outPath ).FirstOrDefault() : null;
-		if ( firstLine == Marker && FromSameFile( target, $"materials/{material}.vmt" ) ) return target; // converted by an earlier map
+		// still good if it's from this version, from the file GMod uses, and none of its textures has gone missing
+		var have = File.Exists( outPath ) ? File.ReadAllLines( outPath ) : [];
+		var whole = have.SelectMany( l => Regex.Matches( l, "\"(materials/[^\"]+\\.tga)\"" ) ).Select( m => m.Groups[1].Value )
+			.All( t => t.StartsWith( "materials/default/" ) || File.Exists( Path.Combine( assetsRoot, t ) ) );
+		if ( have.FirstOrDefault() == Marker && whole && FromSameFile( target, $"materials/{material}.vmt" ) ) return target; // converted by an earlier map
 		var sb = new StringBuilder();
 		sb.AppendLine( Marker );
 		sb.AppendLine( $"// source: materials/{material}.vmt ({shader})" );

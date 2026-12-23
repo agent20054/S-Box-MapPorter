@@ -126,3 +126,7 @@ Measured in GMod screenshots of the main door, the flags with the pipes, and med
    opposite. A file found in several places is noted in materials/mapporter_sources.txt with its hash, so converted files made
    from the wrong copy are made again.
 Textures are written whole and then renamed, so a convert that is stopped can't leave half a texture that later ones reuse.
+
+## v120 (2026-12-22): materials whose textures are missing
+A material from the current version was kept even when one of its textures no longer existed, so s&box failed to compile it. It is
+now made again.

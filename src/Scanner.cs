@@ -97,7 +97,37 @@ static class Scanner
 		var cds = new List<string>();
 		for ( var i = 0; i < Math.Clamp( numCd, 0, 256 ) && cdIdx + i * 4 + 4 <= d.Length; i++ )
 			cds.Add( Paths.Norm( CStr( BitConverter.ToInt32( d, cdIdx + i * 4 ) ) ) );
-		return (cds, tex);
+		return (cds, UsedTextures( d, tex ));
+	}
+
+	/// <summary>The textures a model's meshes draw with, in any of its skins. A model may also name materials that nothing
+	/// uses and that were never shipped (GMod's own concrete barriers do), and those aren't missing.</summary>
+	static List<string> UsedTextures( byte[] d, List<string> all )
+	{
+		try
+		{
+			int Int( int at ) => BitConverter.ToInt32( d, at );
+			int refs = Int( 220 ), families = Int( 224 ), skins = Int( 228 ), parts = Int( 232 ), partAt = Int( 236 );
+			var used = new SortedSet<int>();
+			for ( var i = 0; i < parts; i++ )
+			{
+				var part = partAt + i * 16;
+				for ( var j = 0; j < Int( part + 4 ); j++ )
+				{
+					var model = part + Int( part + 12 ) + j * 148;
+					for ( var k = 0; k < Int( model + 72 ); k++ )
+					{
+						var material = Int( model + Int( model + 76 ) + k * 116 );
+						if ( material < 0 || material >= refs ) { used.Add( material ); continue; }
+						for ( var f = 0; f < Math.Max( 1, families ); f++ )
+							used.Add( BitConverter.ToInt16( d, skins + (f * refs + material) * 2 ) );
+					}
+				}
+			}
+			// anything unexpected in the file: list everything it names
+			return used.Count == 0 || used.Min < 0 || used.Max >= all.Count ? all : used.Select( i => all[i] ).ToList();
+		}
+		catch ( Exception e ) when ( e is ArgumentException or IndexOutOfRangeException ) { return all; }
 	}
 
 	public static ScanResult Scan( string bspPath, List<ContentSource> extra )

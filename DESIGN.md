@@ -167,3 +167,7 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
 - Every question in the double-click window goes through `Ask`, which takes options after the answer (`1 --reindex`). The
   command line uses the same `SetOption`. An unknown option or a wrong value is reported instead of being taken as the path.
 - The menu also offers `props` and `pack`.
+
+## v126 (2026-12-23): scan lists only used model materials
+- A model can name materials that none of its meshes use and that never shipped (GMod's `concrete_barrier00/01.mdl` name 19).
+  The scan reported them as missing. It now follows the meshes through the skin table (`UsedTextures`).

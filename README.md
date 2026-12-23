@@ -31,3 +31,11 @@ Command line:
 Build the exe with:
 
     dotnet publish src -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:PublishTrimmed=true -p:EnableCompressionInSingleFile=true
+
+## Before you publish a converted map
+
+MapPorter only converts files you already have. It gives you no rights to them: maps, models, textures and sounds still
+belong to the people who made them. Get their permission before you publish or share a converted map.
+
+MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunch or Valve. Garry's Mod and s&box belong to
+Facepunch Studios, and Source to Valve. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

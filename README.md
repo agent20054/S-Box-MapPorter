@@ -39,3 +39,9 @@ belong to the people who made them. Get their permission before you publish or s
 
 MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunch or Valve. Garry's Mod and s&box belong to
 Facepunch Studios, and Source to Valve. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Licence
+
+MapPorter's own code is under the [MIT licence](LICENSE). That licence doesn't cover other people's work: the parts that
+follow Valve's Source SDK stay under Valve's Source 1 SDK licence, which only allows sharing them free of charge. Read
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before you use MapPorter's code in anything paid.

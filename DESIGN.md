@@ -194,3 +194,14 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
   closed source, so stars, dusk and sun are left out.
 - `trigger_soundscape` is a box trigger with the soundscape of the `env_soundscape_triggerable` it names.
 - Entities covered elsewhere or with nothing to do in s&box are counted in one line instead of listed as unconverted.
+
+## v129 (2026-12-23): NPC path-finding and wind
+- NPC nodes only decide whether a map gets a navigation mesh. s&box paths over a mesh made from the collision, so the nodes
+  themselves have no use. The settings are Source's human hull (32x72), step 18, slope 45 and jump limits.
+- The scene names a navmesh file, `<map>_scene_data/navmesh/baked.navdata`, that MapPorter writes empty. The editor then
+  generates the mesh on opening and saves it there, without the scene being saved.
+- Every `func_useableladder` gets a `NavMeshLink` of the engine's ladder type, from its foot to its top dismount point.
+- The engine doesn't update the mesh when a door or lift moves. `MapNavigation` asks for new tiles once a mover has come to rest
+  somewhere else, only while the scene has agents. `prop_door_rotating` is tagged `nonav` and opened for NPCs near it.
+- `env_wind` is `MapWind`. `MapRope` runs the rope simulation near the camera, and sways a little without a wind entity too.
+- Ladders: a dismount point only counts for the end it is nearest to. On short ladders the bottom took the top's point.

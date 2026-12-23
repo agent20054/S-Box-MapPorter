@@ -201,3 +201,170 @@ public class MapMessage : MapEntity
 		if ( show ) text.Scale = d * 0.0006f;
 	}
 }
+
+/// <summary>env_wind: a wind with a random strength, and now and then a gust that also turns it (CEnvWindShared::WindThink).</summary>
+public class MapWind : MapEntity
+{
+	[Property] public float MinWind { get; set; } = 20;
+	[Property] public float MaxWind { get; set; } = 50;
+	[Property] public float MinGust { get; set; } = 100;
+	[Property] public float MaxGust { get; set; } = 250;
+	[Property] public float MinGustDelay { get; set; } = 10;
+	[Property] public float MaxGustDelay { get; set; } = 20;
+	[Property] public float GustDuration { get; set; } = 5;
+	[Property] public float GustDirChange { get; set; } = 20;
+	[Property] public float Yaw { get; set; }
+
+	/// <summary>The wind now, in units a second.</summary>
+	public Vector3 Velocity { get; set; }
+
+	bool gusting = true;
+	float switchAt;
+	float varyAt;
+	float aim;
+	float speed;
+	float turn;
+	float vary = 1;
+
+	protected override void OnUpdate()
+	{
+		if ( Scene.IsEditor ) return;
+		float now = Time.Now;
+		if ( now >= varyAt )
+		{
+			varyAt = now + 0.1f;
+			turn = Game.Random.Float( -10, 10 );
+			vary = Game.Random.Float( 0.8f, 1.2f );
+		}
+		if ( now >= switchAt )
+		{
+			if ( gusting )
+			{
+				aim = Game.Random.Float( MinWind, MaxWind );
+				switchAt = now + MinGustDelay + Game.Random.Float( 0, MaxGustDelay );
+			}
+			else
+			{
+				aim = Game.Random.Float( MinGust, MaxGust );
+				Yaw += Game.Random.Float( -GustDirChange, GustDirChange );
+				switchAt = now + GustDuration;
+			}
+			gusting = !gusting;
+		}
+		if ( speed < aim ) speed = Math.Min( aim, speed + 150 * Time.Delta );
+		else speed = Math.Max( aim, speed - 15 * Time.Delta );
+		Velocity = Rotation.FromYaw( Yaw + turn ).Forward * speed * vary;
+	}
+}
+
+/// <summary>A hanging rope that sways: Source's rope simulation, run while the camera is within 1000 units of it. The map's
+/// env_wind moves it, or small gusts of its own when there is none.</summary>
+public class MapRope : Component
+{
+	[Property] public float Slack { get; set; }
+	[Property] public bool Dangling { get; set; }
+
+	LineRenderer line;
+	MapWind wind;
+	Vector3[] pos;
+	Vector3[] prev;
+	Vector3 first;
+	Vector3 last;
+	float spring;
+	float owed;
+	Vector3 gust;
+	float gustTime;
+	float gustLength = 1;
+	float nextGust;
+
+	void Setup()
+	{
+		line = GameObject.GetComponent<LineRenderer>();
+		if ( line == null || line.VectorPoints == null || line.VectorPoints.Count < 4 ) { line = null; Enabled = false; return; }
+		foreach ( MapWind w in Scene.GetAllComponents<MapWind>() ) { wind = w; break; }
+		// every third point is a node, the ones between only round the curve
+		int n = (line.VectorPoints.Count - 1) / 3 + 1;
+		pos = new Vector3[n];
+		prev = new Vector3[n];
+		for ( int i = 0; i < n; i++ ) { pos[i] = line.VectorPoints[i * 3]; prev[i] = pos[i]; }
+		first = pos[0];
+		last = pos[n - 1];
+		float length = 0;
+		// a dangling rope hangs from one end: its links show its length
+		if ( Dangling ) { for ( int i = 1; i < n; i++ ) length += pos[i].Distance( pos[i - 1] ); spring = length / (n - 1); }
+		else spring = Math.Max( 0, ((int)first.Distance( last ) + Slack - 100) / (n - 1) );
+	}
+
+	protected override void OnUpdate()
+	{
+		if ( Scene.IsEditor || Scene.Camera == null ) return;
+		if ( pos == null ) { Setup(); if ( pos == null ) return; }
+		Vector3 eye = Scene.Camera.WorldPosition;
+		Vector3 along = last - first;
+		float t = along.LengthSquared > 0 ? Math.Clamp( Vector3.Dot( eye - first, along ) / along.LengthSquared, 0, 1 ) : 0;
+		if ( eye.Distance( first + along * t ) > 1000 ) return;
+
+		gustTime += Time.Delta;
+		nextGust -= Time.Delta;
+		if ( nextGust <= 0 )
+		{
+			gust = Vector3.Random.Normal * 50 * Game.Random.Float( -1, 1 );
+			gustTime = 0;
+			gustLength = Game.Random.Float( 2, 3 );
+			nextGust = Game.Random.Float( 3, 4 );
+		}
+		Vector3 push = new Vector3( 0, 0, -1500 );
+		if ( wind != null && wind.Velocity.Length > 0 ) push += wind.Velocity * 10;
+		else if ( gustTime < gustLength ) push += gust * (1 - MathF.Cos( gustTime / gustLength * MathF.PI ));
+
+		owed = Math.Min( owed + Time.Delta, 0.1f );
+		bool moved = false;
+		while ( owed >= 0.02f ) { owed -= 0.02f; Step( push * 0.0002f ); moved = true; }
+		if ( moved ) Draw();
+	}
+
+	void Step( Vector3 fall )
+	{
+		int n = pos.Length;
+		for ( int i = 0; i < n; i++ )
+		{
+			Vector3 was = pos[i];
+			pos[i] += (pos[i] - prev[i]) * 0.98f + fall;
+			prev[i] = was;
+		}
+		for ( int k = 0; k < 3; k++ )
+		{
+			for ( int i = 0; i + 1 < n; i++ )
+			{
+				Vector3 to = pos[i] - pos[i + 1];
+				float len = to.Length;
+				if ( len <= spring || len < 0.00001f ) continue;
+				to = to * (1 - spring / len) * 0.5f;
+				pos[i] -= to;
+				pos[i + 1] += to;
+			}
+			pos[0] = first;
+			if ( !Dangling ) pos[n - 1] = last;
+		}
+	}
+
+	void Draw()
+	{
+		int n = pos.Length;
+		List<Vector3> points = new List<Vector3>( n * 3 );
+		for ( int i = 0; i + 1 < n; i++ )
+		{
+			Vector3 a = pos[Math.Max( 0, i - 1 )];
+			Vector3 b = pos[i];
+			Vector3 c = pos[i + 1];
+			Vector3 d = pos[Math.Min( n - 1, i + 2 )];
+			for ( int s = 0; s < 3; s++ )
+			{
+				float t = s / 3f;
+				points.Add( (b * 2 + (c - a) * t + (a * 2 - b * 5 + c * 4 - d) * t * t + (b * 3 - a - c * 3 + d) * t * t * t) * 0.5f );
+			}
+		}
+		points.Add( pos[n - 1] );
+		line.VectorPoints = points;
+	}
+}

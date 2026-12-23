@@ -1686,6 +1686,8 @@ public class MapLadder : Component
 			for ( int i = 0; i < points.Count; i++ )
 			{
 				float d = points[i].Distance( end );
+				// on a short ladder the other end's point can be in reach too
+				if ( d > points[i].Distance( end == Top ? Bottom : Top ) ) continue;
 				if ( d < bestD ) { bestD = d; best = i; }
 			}
 			if ( best < 0 ) continue;

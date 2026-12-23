@@ -18,6 +18,7 @@
     <Compile Remove="sbox/**" />
     <EmbeddedResource Include="sbox/MapEntities.csx" LogicalName="MapEntities.csx" />
     <EmbeddedResource Include="sbox/MapEffects.csx" LogicalName="MapEffects.csx" />
+    <EmbeddedResource Include="sbox/MapNavigation.csx" LogicalName="MapNavigation.csx" />
     <EmbeddedResource Include="sbox/MapLightmapProbe.csx" LogicalName="MapLightmapProbe.csx" />
     <EmbeddedResource Include="sbox/MapAmbientProbes.csx" LogicalName="MapAmbientProbes.csx" />
     <EmbeddedResource Include="sbox/MapColorCorrection.csx" LogicalName="MapColorCorrection.csx" />

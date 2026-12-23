@@ -166,11 +166,13 @@ Check what `pack` would put in the `.gma`:
   model animations.
 - **Things that work:** doors, lifts, buttons, triggers, trains, ladders, teleports and most map logic.
 - **Water:** becomes s&box's own water, so you can swim in it.
+- **NPC path-finding:** maps with NPC nodes get s&box's navigation mesh, with ladders, jumps and drops. s&box makes the mesh
+  the first time you open the map in the editor, so give it time to finish. The map doesn't come with NPCs.
 - **Sound:** ambient sounds, door sounds and soundscapes.
-- **Effects:** glows and light beams, ropes and cables, screen shake, the sun's glow, falling snow, painted skies and particle
+- **Effects:** glows and light beams, ropes and cables that sway in the wind, screen shake, the sun's glow, falling snow, painted skies and particle
   systems made of sprites.
 
-Not everything has an equivalent yet. Steam, sparks, fire, embers, rain and wind are left out, and painted skies lose their
+Not everything has an equivalent yet. Steam, sparks, fire, embers and rain are left out, and painted skies lose their
 stars and sunset colours. Each conversion ends with a list called "Entities not converted yet". Lua scripts and gamemodes
 aren't converted either. When a map's button runs Lua that only sends inputs to other entities, MapPorter connects the button
 to them directly, but conditions in the script, such as "admins only", are lost.

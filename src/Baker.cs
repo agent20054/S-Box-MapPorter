@@ -464,7 +464,8 @@ static class Baker
 		var handled = 0; // entities whose work is done elsewhere, or that s&box has no use for
 		var ropesGo = GameObject( "Ropes", Vector3.Zero, Quaternion.Identity );
 		var effectsGo = GameObject( "Effects", Vector3.Zero, Quaternion.Identity );
-		var ropes = new List<(Vector3 Start, Vector3 End, float Slack, int Type, float Width, string Material, float TextureScale, bool Dangling)>();
+		var ropes = new List<(Vector3 Start, Vector3 End, float Slack, int Type, float Width, string Material, float TextureScale, bool Dangling, bool NoWind)>();
+		var ladderWays = new List<(Vector3 Foot, Vector3 Top)>();
 		ParticleSystems? particles = null; var particleCount = 0; var effectNotes = new SortedSet<string>( StringComparer.Ordinal );
 		(string Name, string Top, string Bottom)? paintedSky = null;
 		var spawnClasses = new HashSet<string> { "info_player_start", "info_player_deathmatch", "info_player_combine", "info_player_rebel", "info_player_counterterrorist", "info_player_terrorist", "info_player_teamspawn" };
@@ -631,7 +632,7 @@ static class Baker
 				// a rope hangs from each of these to the one its NextKey names
 				float RN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
 				if ( K( "NextKey" ) is { Length: > 0 } next && originOfName.TryGetValue( next, out var ropeEnd ) && ropeEnd != origin )
-					ropes.Add( (origin, ropeEnd, RN( "Slack", 0 ), (int)RN( "Type", 0 ), RN( "Width", 2 ), K( "RopeMaterial" ) is { Length: > 0 } rm ? rm : "cable/cable", RN( "TextureScale", 1 ), RN( "Dangling", 0 ) != 0) );
+					ropes.Add( (origin, ropeEnd, RN( "Slack", 0 ), (int)RN( "Type", 0 ), RN( "Width", 2 ), K( "RopeMaterial" ) is { Length: > 0 } rm ? rm : "cable/cable", RN( "TextureScale", 1 ), RN( "Dangling", 0 ) != 0, RN( "NoWind", 0 ) != 0) );
 				continue;
 			}
 			if ( cls == "info_particle_system" && K( "effect_name" ) is { Length: > 0 } fxName )
@@ -657,6 +658,16 @@ static class Baker
 				AddComponent( pgo, Component( "MapParticles", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", startActive), ("DrawDistance", drawDist) ) );
 				AddChild( effectsGo, pgo );
 				particleCount++;
+				continue;
+			}
+			if ( cls == "env_wind" )
+			{
+				// what sways in it: the ropes. The falling snow keeps its own course, as in Source
+				float WN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+				var wgo = GameObject( name, origin, Quaternion.Identity );
+				AddComponent( wgo, Component( "MapWind", ("MinWind", WN( "minwind", 20 )), ("MaxWind", WN( "maxwind", 50 )), ("MinGust", WN( "mingust", 100 )), ("MaxGust", WN( "maxgust", 250 )),
+					("MinGustDelay", WN( "mingustdelay", 10 )), ("MaxGustDelay", WN( "maxgustdelay", 20 )), ("GustDuration", WN( "gustduration", 5 )), ("GustDirChange", WN( "gustdirchange", 20 )), ("Yaw", ang.Y) ) );
+				AddChild( effectsGo, wgo );
 				continue;
 			}
 			if ( cls == "env_sun" )
@@ -822,6 +833,10 @@ static class Baker
 				AddComponent( lgo, Component( "MapLadder", ("Top", $"{F( top.X )},{F( top.Y )},{F( top.Z )}"), ("Bottom", $"{F( bottom.X )},{F( bottom.Y )},{F( bottom.Z )}"),
 					("Dismounts", string.Join( ";", dismounts )) ) );
 				AddChild( entGo, lgo );
+				// the way up for NPCs: from the ladder's foot, level with where they get on, to where they get off at the top
+				Vector3? Landing( Vector3 end ) => ents.Where( x => x.TryGetValue( "classname", out var dc ) && dc.Count > 0 && dc[0] == "info_ladder_dismount" && x.TryGetValue( "origin", out _ ) )
+					.Select( x => (Vector3?)ParseVec( x["origin"][0] ) ).Where( d => Vector3.Distance( d!.Value, end ) < 160 && Vector3.Distance( d.Value, end ) < Vector3.Distance( d.Value, end == top ? bottom : top ) ).OrderBy( d => Vector3.Distance( d!.Value, end ) ).FirstOrDefault();
+				ladderWays.Add( (new Vector3( bottom.X, bottom.Y, Landing( bottom )?.Z ?? bottom.Z ), Landing( top ) ?? top) );
 				behaviours++;
 				continue;
 			}
@@ -1045,6 +1060,8 @@ static class Baker
 					float N( string key, float def ) => float.TryParse( K( key ), Inv, out var f ) ? f : def;
 					var flags = (int)N( "spawnflags", 0 );
 					var doorSounds = sounds.DoorSounds( Paths.Norm( mdlName ), skinNo, K );
+					// NPCs open these themselves, so their paths lead through them (MapNavigation)
+					if ( (flags & 2048) == 0 ) go["Tags"] = "nonav";
 					AddComponent( go, Component( "MapDoorRotating",
 						("TargetName", K( "targetname" ) ?? ""),
 						("Distance", N( "distance", 90 )),
@@ -1271,6 +1288,8 @@ static class Baker
 				// Source repeats a rope's texture every (its length in pixels x TextureScale / 4) units
 				("Texturing", new JsonObject { ["Texture"] = TextureJson( rtex.Png ), ["Material"] = null, ["WorldSpace"] = true, ["UnitsPerTexture"] = MathF.Max( 1, rtex.Length * MathF.Max( rope.TextureScale, 0.01f ) / 4 ),
 					["Scale"] = 1, ["Offset"] = 0, ["Scroll"] = 0, ["FilterMode"] = "Bilinear", ["TextureAddressMode"] = "Wrap", ["Clamp"] = false }) ) );
+			// two-node ropes are pulled straight and can't sway
+			if ( !rope.NoWind && pts.Count > 2 && !InSky( rope.Start ) ) AddComponent( line, Component( "MapRope", ("Slack", rope.Slack), ("Dangling", rope.Dangling) ) );
 			AddChild( InSky( rope.Start ) ? sky3d : ropesGo, line );
 		}
 		// entities and lights in the skybox's room (its props, sprites, trains) are part of the skybox: scaled up with it
@@ -1515,6 +1534,27 @@ static class Baker
 			w( $"  visibility: {portalCount} areaportals, entities drawn only where their area connects (Source's rule)" );
 		}
 		roots.Add( (JsonNode)entGo );
+		// NPC nodes: s&box walks NPCs over a navigation mesh made from the map's collision, so a map meant for NPCs gets one
+		var npcNodes = ents.Count( x => x.TryGetValue( "classname", out var nc ) && nc.Count > 0 && nc[0].StartsWith( "info_node", StringComparison.OrdinalIgnoreCase ) );
+		var navBake = $"maps/{bsp.Name}/{bsp.Name}_scene_data/navmesh/baked.navdata";
+		if ( npcNodes > 0 )
+		{
+			var navGo = GameObject( "Navigation", Vector3.Zero, Quaternion.Identity );
+			AddComponent( navGo, Component( "MapNavigation" ) );
+			foreach ( var (foot, ladderTop) in ladderWays )
+			{
+				var link = GameObject( "ladder", Vector3.Zero, Quaternion.Identity );
+				AddComponent( link, Component( "Sandbox.NavMeshLink", ("LocalStartPosition", $"{F( foot.X )},{F( foot.Y )},{F( foot.Z )}"), ("LocalEndPosition", $"{F( ladderTop.X )},{F( ladderTop.Y )},{F( ladderTop.Z )}"),
+					("IsBiDirectional", true), ("ConnectionRadius", 64), ("Type", "navigation/ladder.navlink") ) );
+				AddChild( navGo, link );
+			}
+			roots.Add( (JsonNode)navGo );
+			// an empty file: the editor makes the mesh when the map is opened and saves it here
+			var navPath = Path.Combine( projectRoot, "Assets", navBake );
+			Directory.CreateDirectory( Path.GetDirectoryName( navPath )! );
+			File.WriteAllBytes( navPath, [] );
+			w( $"  NPC path-finding: on ({npcNodes} NPC nodes in the map, {ladderWays.Count} ladders); s&box makes its navigation mesh when you open the map" );
+		}
 		foreach ( var extra in new[] { ropesGo, effectsGo } ) if ( ((JsonArray)extra["Children"]!).Count > 0 ) roots.Add( (JsonNode)extra );
 		if ( lightmapMeshes is { Count: > 0 } )
 		{
@@ -1566,7 +1606,10 @@ static class Baker
 				["TimeScale"] = 1,
 				["WantsSystemScene"] = true,
 				["Metadata"] = new JsonObject { ["Title"] = bsp.Name },
-				["NavMesh"] = new JsonObject { ["Enabled"] = false, ["IncludeStaticBodies"] = true, ["IncludeKeyframedBodies"] = true, ["EditorAutoUpdate"] = true, ["AgentHeight"] = 64, ["AgentRadius"] = 16, ["AgentStepSize"] = 18, ["AgentMaxSlope"] = 40, ["ExcludedBodies"] = "", ["IncludedBodies"] = "" },
+				// Source's human NPC: its hull, step, steepest floor and how far it jumps and drops
+				["NavMesh"] = new JsonObject { ["Enabled"] = npcNodes > 0, ["IncludeStaticBodies"] = true, ["IncludeKeyframedBodies"] = true, ["EditorAutoUpdate"] = false, ["AgentHeight"] = 72, ["AgentRadius"] = 16, ["AgentStepSize"] = 18, ["AgentMaxSlope"] = 45,
+					["GenerateLinks"] = npcNodes > 0, ["AgentMaxDrop"] = 192, ["AgentMaxJumpDistance"] = 250, ["AgentMaxJumpHeight"] = 80, ["ExcludedBodies"] = "nonav", ["IncludedBodies"] = "",
+					["BakedDataPath"] = npcNodes > 0 ? new JsonObject { ["$reference_type"] = "filereference", ["path"] = navBake } : null },
 				// GMod's lighting is baked (vrad): s&box's lightmap bake is the equivalent. Press Bake in the scene's Lightmap settings once per conversion.
 				["Lightmap"] = new JsonObject { ["Size"] = "Size4096", ["Quality"] = "Medium", ["Denoise"] = true, ["RealtimeSunShadows"] = true, ["Bounces"] = 2, ["AmbientOcclusion"] = 128, ["BakeFog"] = false, ["ProbeSpacing"] = ProbeSpacing( probeSize ) },
 			},
@@ -1832,7 +1875,7 @@ static class Baker
 
 	static void WriteRuntimeCode( string projectRoot, Action<string> w )
 	{
-		foreach ( var name in new[] { "MapEntities.csx", "MapEffects.csx", "MapLightmapProbe.csx", "MapAmbientProbes.csx", "MapColorCorrection.csx", "mapporter_color_correction.shader" } )
+		foreach ( var name in new[] { "MapEntities.csx", "MapEffects.csx", "MapNavigation.csx", "MapLightmapProbe.csx", "MapAmbientProbes.csx", "MapColorCorrection.csx", "mapporter_color_correction.shader" } )
 		{
 			using var res = typeof( Baker ).Assembly.GetManifestResourceStream( name );
 			if ( res is null ) continue;

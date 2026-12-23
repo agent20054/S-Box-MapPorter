@@ -127,9 +127,27 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	{
 		material = Paths.Norm( material );
 		if ( done.TryGetValue( material, out var path ) ) return path;
-		path = Convert( material );
+		path = material.EndsWith( BlendMark ) ? Blended( Get( material[..^BlendMark.Length] ) ) : Convert( material );
 		done[material] = path;
 		return path;
+	}
+
+	/// <summary>Added to a material's name to get its see-through twin, for what fades or is drawn part transparent. s&box
+	/// fades a solid material by leaving out pixels (alpha to coverage); only a translucent one blends smoothly.</summary>
+	public const string BlendMark = "|blend";
+
+	public string Blended( string vmat )
+	{
+		var source = Path.Combine( assetsRoot, vmat );
+		if ( vmat.StartsWith( "materials/tools/" ) || !File.Exists( source ) || IsSeeThrough( vmat ) ) return vmat;
+		var text = File.ReadAllText( source );
+		var shader = Regex.Match( text, "\tshader \"standard\\.vfx\"\r?\n" );
+		if ( !shader.Success ) return vmat;
+		text = text.Insert( shader.Index + shader.Length, "\tF_TRANSLUCENT 1\n" );
+		var target = vmat[..^".vmat".Length] + "_blend.vmat";
+		var path = Path.Combine( assetsRoot, target );
+		if ( !File.Exists( path ) || File.ReadAllText( path ) != text ) { File.WriteAllText( path, text ); MaterialsWritten++; }
+		return target;
 	}
 
 	(string Shader, Dictionary<string, string> Kv)? LoadVmt( string material, int depth = 0 )

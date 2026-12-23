@@ -418,6 +418,7 @@ static class Baker
 			if ( e0.TryGetValue( "targetname", out var lon ) && lon.Count > 0 && lon[0].Length > 0 && e0.TryGetValue( "origin", out var loo ) && loo.Count > 0 )
 				originOfName.TryAdd( lon[0], ParseVec( loo[0] ) );
 		// func_areaportalwindow: its target brush stands in for what's behind the window, and is only drawn from far away
+		var fading = new List<JsonObject>();
 		var fadeWindows = new Dictionary<string, (float Start, float End, float Limit)>( StringComparer.OrdinalIgnoreCase );
 		foreach ( var e0 in ents )
 			if ( e0.TryGetValue( "classname", out var fc ) && fc.Count > 0 && fc[0] == "func_areaportalwindow" && e0.TryGetValue( "target", out var ft ) && ft.Count > 0 )
@@ -802,6 +803,8 @@ static class Baker
 				var shift = origin != Vector3.Zero && world.Models[mi].Origin == Vector3.Zero && !IsCentered( world, mi );
 				// with GMod's lighting: draw the model's compiled faces, which carry its baked lightmap, and keep the brushes for collision
 				var faceLit = lightmapMeshes is not null;
+				// its render mode and amount make it part transparent
+				var blends = K( "rendermode" ) is { } blendMode && blendMode != "0" && float.TryParse( K( "renderamt" ), Inv, out var blendAmt ) && blendAmt < 255;
 				if ( faceLit )
 				{
 					var fpolys = new List<Poly>();
@@ -816,6 +819,7 @@ static class Baker
 						poly.PlaneIndex = face.Plane;
 						poly.LightFace = fi;
 						if ( Invisible( mats.Get( poly.Material ) ) ) continue;
+						if ( blends ) poly.Material += MaterialConverter.BlendMark;
 						poly.UvPoints = [.. poly.Points];
 						if ( shift ) for ( var i = 0; i < poly.Points.Count; i++ ) poly.Points[i] -= origin;
 						fpolys.Add( poly );
@@ -841,6 +845,7 @@ static class Baker
 				{
 					var polys = BrushGeometry.Brush( world, bi, s => !MaterialConverter.IsSkippedFace( world.MaterialOf( world.BrushSides[s].TexInfo ) ) );
 					if ( shift ) foreach ( var p in polys ) for ( var i = 0; i < p.Points.Count; i++ ) p.Points[i] -= origin;
+					if ( blends && !faceLit ) foreach ( var p in polys ) p.Material += MaterialConverter.BlendMark;
 					if ( nonSolid && faceLit ) continue;
 					var child = BrushObject( $"brush_{bi}", polys, mats, false, relativeTo: Vector3.Zero, isStatic: behaviour is null && !rides, collisionOnly: faceLit, noCollision: nonSolid );
 					if ( child is null ) continue;
@@ -855,6 +860,7 @@ static class Baker
 				if ( behaviour is not null ) { AddComponent( go, behaviour ); behaviours++; }
 				if ( K( "targetname" ) is { Length: > 0 } fwName && fadeWindows.TryGetValue( fwName, out var fw ) )
 					AddComponent( go, Component( "MapFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit) ) );
+				if ( K( "targetname" ) is { Length: > 0 } fadeName && fadeWindows.ContainsKey( fadeName ) ) fading.Add( go );
 				if ( K( "parentname" ) is { Length: > 0 } parent ) parented.Add( (go, parent, origin) );
 				if ( K( "targetname" ) is { Length: > 0 } tname2 ) named[tname2] = (go, origin);
 				AddChild( entGo, go );
@@ -1421,6 +1427,8 @@ static class Baker
 				((JsonArray)skyScene["GameObjects"]!).Add( (JsonNode)skyProbe );
 			}
 		}
+		// after the lightmaps: the copies share their meshes' place in it
+		foreach ( var go in fading ) AddBlendCopies( go, mats );
 		if ( skyScene is not null )
 		{
 			var skyScenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + "_skybox.scene" );
@@ -1478,6 +1486,29 @@ static class Baker
 		if ( K( "rendermode" ) is { } rm && rm != "0" && float.TryParse( K( "renderamt" ), Inv, out var ra ) ) a = ra;
 		if ( r >= 255 && g >= 255 && b >= 255 && a >= 255 ) return null;
 		return $"{F( r / 255 )},{F( g / 255 )},{F( b / 255 )},{F( a / 255 )}";
+	}
+
+	/// <summary>Gives every drawn mesh of a fading brush a copy in see-through materials, which MapFadeBrush shows while the
+	/// brush is part faded. Solid materials can't blend, and see-through ones sort badly when the brush is fully solid.</summary>
+	static void AddBlendCopies( JsonObject go, MaterialConverter mats )
+	{
+		foreach ( var k in ((JsonArray)go["Children"]!).OfType<JsonObject>().ToList() )
+			foreach ( var c in ((JsonArray)k["Components"]!).OfType<JsonObject>().ToList() )
+			{
+				if ( c["__type"]?.GetValue<string>() != "Sandbox.MeshComponent" || c["RenderType"]?.GetValue<string>() == "Off" || c["HideInGame"]?.GetValue<bool>() == true ) continue;
+				var copy = (JsonObject)c.DeepClone();
+				copy["__guid"] = Guid.NewGuid().ToString();
+				copy["Collision"] = "None";
+				copy["RenderType"] = "ShadowsOnly";
+				var used = (JsonArray)copy["Mesh"]!["Materials"]!;
+				for ( var i = 0; i < used.Count; i++ ) if ( used[i]?.GetValue<string>() is { } m ) used[i] = mats.Blended( m );
+				var child = (JsonObject)k.DeepClone();
+				child["__guid"] = Guid.NewGuid().ToString();
+				child["Name"] = "fade_blend";
+				child["Children"] = new JsonArray();
+				child["Components"] = new JsonArray( copy );
+				AddChild( go, child );
+			}
 	}
 
 	static void TintMeshes( JsonObject go, string color )

@@ -148,3 +148,12 @@ now made again.
 water.shader uses SurfaceColor and UndersideColor as linear light, where standard.vfx converts g_vColorTint in the shader
 (SrgbGammaToLinear). v121 wrote them as gamma, so water was about 3 times too bright and looked milky. Now linear: $fogcolor's
 RGB as it is for cheap water on LDR maps, else converted with 2.2. Slime pools on rp_coruscantbelow are 12 to 40 units deep.
+
+## v123 (2026-12-22): smooth fades
+s&box's standard shader fades a solid material by leaving out pixels (alpha to coverage), so `MapFadeBrush`
+(func_areaportalwindow targets) looked like random dots. Only `F_TRANSLUCENT` materials blend.
+- Every drawn mesh of a fading brush gets a copy, `fade_blend`, with see-through twins of its materials
+  (`<name>_blend.vmat`). The copy is drawn while the brush is part faded, and the solid mesh when it is fully solid:
+  translucent materials write no depth, so a hollow building stand-in would sort wrongly if it always used them.
+  The copy shares its mesh's `LightmapOffset`, so a saved lightmap layout stays valid.
+- Brush entities with a render mode and `renderamt` below 255 use the see-through twins directly.

@@ -1210,6 +1210,7 @@ public class MapFadeBrush : Component
 	float alpha = -1;
 	List<MeshComponent> drawn;
 	List<Color> tints;
+	bool hasBlend;
 
 	protected override void OnUpdate()
 	{
@@ -1218,7 +1219,12 @@ public class MapFadeBrush : Component
 			drawn = new List<MeshComponent>();
 			tints = new List<Color>();
 			foreach ( MeshComponent m in GameObject.Components.GetAll<MeshComponent>( FindMode.EverythingInSelfAndDescendants ) )
-				if ( m.RenderType != ModelRenderer.ShadowRenderType.Off && !m.HideInGame ) { drawn.Add( m ); tints.Add( m.Color ); }
+				if ( m.RenderType != ModelRenderer.ShadowRenderType.Off && !m.HideInGame )
+				{
+					drawn.Add( m );
+					tints.Add( m.Color );
+					if ( m.GameObject.Name == "fade_blend" ) hasBlend = true;
+				}
 		}
 		CameraComponent cam = Scene.Camera;
 		if ( cam == null ) return;
@@ -1228,12 +1234,14 @@ public class MapFadeBrush : Component
 		float d = c.Distance( p );
 		float a = FadeEnd > FadeStart ? TranslucencyLimit + (d - FadeStart) / (FadeEnd - FadeStart) * (1 - TranslucencyLimit) : (d >= FadeEnd ? 1 : TranslucencyLimit);
 		a = Math.Clamp( a, Math.Clamp( TranslucencyLimit, 0, 1 ), 1 );
-		if ( Math.Abs( a - alpha ) < 0.01f ) return;
+		if ( a == alpha || (Math.Abs( a - alpha ) < 0.002f && a > 0 && a < 1) ) return;
 		alpha = a;
 		for ( int i = 0; i < drawn.Count; i++ )
 		{
 			// ShadowsOnly keeps it out of the game view (Off only stops its shadows); the tint's alpha fades the rest
-			drawn[i].RenderType = a > 0.01f ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
+			// while it fades, only its see-through copy is drawn: s&box fades a solid material by leaving out pixels
+			bool shown = a > 0.002f && (!hasBlend || (drawn[i].GameObject.Name == "fade_blend") == (a < 1));
+			drawn[i].RenderType = shown ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
 			Color t = tints[i];
 			drawn[i].Color = new Color( t.r, t.g, t.b, t.a * a );
 		}

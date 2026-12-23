@@ -312,7 +312,7 @@ static class LightmapWriter
 					tris[i] = t;
 				}
 			}
-		var charts = meshes.Select( m =>
+		var charts = meshes.AsParallel().AsOrdered().Select( m =>
 		{
 			var corners = new Vector3[m.Triangles.Count * 3];
 			for ( var i = 0; i < m.Triangles.Count; i++ )

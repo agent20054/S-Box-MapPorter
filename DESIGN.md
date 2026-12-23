@@ -171,3 +171,8 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
 ## v126 (2026-12-23): scan lists only used model materials
 - A model can name materials that none of its meshes use and that never shipped (GMod's `concrete_barrier00/01.mdl` name 19).
   The scan reported them as missing. It now follows the meshes through the skin table (`UsedTextures`).
+
+## v127 (2026-12-23): missing materials follow the skins the map uses
+- v126 counted every skin of a model. Maps can pack an older copy of a model with more skins (gm_vyten's barriers have 10,
+  9 of them never shipped), so the false alarms stayed. A missing material is now only reported when a skin the map places
+  draws with it. Materials for other skins are still included when they exist, so `pack` keeps them.

@@ -97,18 +97,20 @@ static class Scanner
 		var cds = new List<string>();
 		for ( var i = 0; i < Math.Clamp( numCd, 0, 256 ) && cdIdx + i * 4 + 4 <= d.Length; i++ )
 			cds.Add( Paths.Norm( CStr( BitConverter.ToInt32( d, cdIdx + i * 4 ) ) ) );
-		return (cds, UsedTextures( d, tex ));
+		return (cds, tex);
 	}
 
-	/// <summary>The textures a model's meshes draw with, in any of its skins. A model may also name materials that nothing
-	/// uses and that were never shipped (GMod's own concrete barriers do), and those aren't missing.</summary>
-	static List<string> UsedTextures( byte[] d, List<string> all )
+	/// <summary>The textures a model's meshes draw with in the skins the map gives it. A model may also name materials for
+	/// other skins that were never shipped (GMod's own concrete barriers do), and those aren't missing.</summary>
+	static HashSet<string> UsedTextures( byte[] d, List<string> all, IEnumerable<int> skinsPlaced )
 	{
 		try
 		{
 			int Int( int at ) => BitConverter.ToInt32( d, at );
 			int refs = Int( 220 ), families = Int( 224 ), skins = Int( 228 ), parts = Int( 232 ), partAt = Int( 236 );
 			var used = new SortedSet<int>();
+			// a skin the model doesn't have draws as the first one
+			var placed = skinsPlaced.Select( k => k >= 0 && k < families ? k : 0 ).DefaultIfEmpty( 0 ).Distinct().ToList();
 			for ( var i = 0; i < parts; i++ )
 			{
 				var part = partAt + i * 16;
@@ -119,15 +121,15 @@ static class Scanner
 					{
 						var material = Int( model + Int( model + 76 ) + k * 116 );
 						if ( material < 0 || material >= refs ) { used.Add( material ); continue; }
-						for ( var f = 0; f < Math.Max( 1, families ); f++ )
+						foreach ( var f in placed )
 							used.Add( BitConverter.ToInt16( d, skins + (f * refs + material) * 2 ) );
 					}
 				}
 			}
 			// anything unexpected in the file: list everything it names
-			return used.Count == 0 || used.Min < 0 || used.Max >= all.Count ? all : used.Select( i => all[i] ).ToList();
+			return used.Count == 0 || used.Min < 0 || used.Max >= all.Count ? [.. all] : used.Select( i => all[i] ).ToHashSet();
 		}
-		catch ( Exception e ) when ( e is ArgumentException or IndexOutOfRangeException ) { return all; }
+		catch ( Exception e ) when ( e is ArgumentException or IndexOutOfRangeException ) { return [.. all]; }
 	}
 
 	public static ScanResult Scan( string bspPath, List<ContentSource> extra )
@@ -148,6 +150,17 @@ static class Scanner
 				Want( Paths.Norm( $"materials/skybox/{sky}{side}.vmt" ), "skybox" );
 		foreach ( var dm in world.GetValueOrDefault( "detailmaterial" ) ?? [] )
 			Want( Paths.WithExt( "materials/" + dm, ".vmt" ), "detail sprites" );
+
+		var skins = new Dictionary<string, HashSet<int>>( StringComparer.Ordinal ); // model -> the skins the map places it in
+		void Placed( string model, int skin )
+		{
+			if ( !skins.TryGetValue( model, out var set ) ) skins[model] = set = [];
+			set.Add( skin );
+		}
+		foreach ( var sp in bsp.StaticPropInstances() ) Placed( Paths.Norm( sp.Model ), sp.Skin );
+		foreach ( var e in ents )
+			if ( e.GetValueOrDefault( "model" )?.FirstOrDefault() is { } em )
+				Placed( Paths.Norm( em ), int.TryParse( e.GetValueOrDefault( "skin" )?.FirstOrDefault(), out var es ) ? es : 0 );
 
 		foreach ( var e in ents )
 		{
@@ -181,10 +194,12 @@ static class Scanner
 				if ( r.Read( p ) is { } data )
 				{
 					var (cds, texs) = MdlMaterials( data );
+					var used = UsedTextures( data, texs, skins.GetValueOrDefault( p ) ?? [] );
 					foreach ( var t in texs )
 					{
 						var candidates = (cds.Count > 0 ? cds : [""]).Select( cd => Paths.Norm( $"materials/{cd}/{t}.vmt" ) ).ToList();
-						Want( candidates.FirstOrDefault( c => r.Find( c ) is not null ) ?? candidates[0], $"model {p}" );
+						if ( candidates.FirstOrDefault( c => r.Find( c ) is not null ) is { } found ) Want( found, $"model {p}" );
+						else if ( used.Contains( t ) ) Want( candidates[0], $"model {p}" );
 					}
 				}
 			}

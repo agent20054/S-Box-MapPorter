@@ -10,6 +10,7 @@ workshop_cache/
 gmod_index_cache.json
 *_report.txt
 last_report.txt
+last_project.txt
 # maps and game content never go in here
 *.bsp
 *.gma

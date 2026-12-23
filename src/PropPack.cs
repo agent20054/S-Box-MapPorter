@@ -6,7 +6,7 @@ namespace MapPorter;
 
 /// <summary>
 /// "props" mode: turns GMod models into spawnable s&box props (physics hull, so they fall and can be picked up) inside an
-/// s&box project, and writes the gamemode prop lists (content/proplists/*.proplist) so they show in the Q menu's Props tab.
+/// s&box project, and writes prop lists (content/proplists/*.proplist, plain JSON) that a gamemode's spawn menu can read.
 /// Targets: a content folder (every .mdl under its models/ folder) or .bsp maps (every model the map uses).
 /// </summary>
 static class PropPack
@@ -61,7 +61,7 @@ static class PropPack
 			if ( n % 25 == 0 ) Console.Error.WriteLine( $"  {n}/{picked.Count} ..." );
 			var vmdl = models.Get( m, physicsHull: true );
 			if ( vmdl is null ) continue;
-			if ( Rules( vmdl ) is null ) { w( $"  skipped (path has characters the gamemode refuses): {vmdl}" ); continue; }
+			if ( Rules( vmdl ) is null ) { w( $"  skipped (path has characters s&box asset paths shouldn't have): {vmdl}" ); continue; }
 			var folder = Path.GetDirectoryName( m )!.Replace( '\\', '/' );
 			entries.Add( (folder, vmdl, Title( m )) );
 		}
@@ -122,7 +122,7 @@ static class PropPack
 		File.WriteAllText( Path.Combine( dir, id + ".proplist" ), o.ToJsonString( new JsonSerializerOptions { WriteIndented = true } ) );
 	}
 
-	/// <summary>the gamemode's BuildRules.NormalizeAssetPath: lowercase a-z 0-9 _ - . / only, at most 200 chars.</summary>
+	/// <summary>Safe asset paths: lowercase a-z 0-9 _ - . / only, at most 200 chars.</summary>
 	static string? Rules( string vmdl )
 	{
 		var p = vmdl.Replace( '\\', '/' ).ToLowerInvariant();

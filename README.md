@@ -1,47 +1,203 @@
 # MapPorter: GMod maps as native s&box maps
 
-Converts a GMod `.bsp` into real s&box assets in your project: scene, meshes, materials, models, sounds, doors and
-buttons, and GMod's own baked lighting. Players don't need GMod.
+MapPorter converts a Garry's Mod map (`.bsp`) into real s&box assets inside your own s&box project: a scene, meshes,
+materials, models, sounds, working doors and buttons, and the lighting that was baked into the GMod map. People who play the
+converted map don't need Garry's Mod.
 
-## Use
+MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunch or Valve.
 
-Double-click `MapPorter.exe` (or drag a `.bsp`, or a folder containing `maps/`, onto it), then pick:
+- [What you need](#what-you-need)
+- [Quick start](#quick-start)
+- [Why you convert twice](#why-you-convert-twice)
+- [Command line](#command-line)
+- [Commands](#commands)
+- [Options](#options)
+- [Examples](#examples)
+- [What gets converted](#what-gets-converted)
+- [Troubleshooting](#troubleshooting)
+- [Build it yourself](#build-it-yourself)
 
-1. **Convert** to a native s&box map.
-2. **Scan only**: list every material, texture, model and sound the map needs, and which are missing.
+## What you need
 
-The first time you convert a map, open its scene in s&box once and let it load, then convert it again. s&box saves its
-lightmap layout when the map opens, and the lighting looks patchy until MapPorter has used it.
+- Windows, with **Garry's Mod** and **s&box** installed through Steam. MapPorter finds both by itself.
+- An **s&box project** to put the map in. Create one in the s&box editor if you don't have one.
+- The **map's `.bsp` file**. Workshop maps are packed inside a `.gma` file, so extract that first, for example with `gmad.exe`
+  from Garry's Mod's `bin` folder.
+- The **content the map uses**. If the Workshop page lists required addons, subscribe to them and let Garry's Mod download
+  them. MapPorter reads them from there. Without them, some models and textures will be missing.
 
-Command line:
+## Quick start
 
-    MapPorter.exe bake|scan <bsp or folder> --project "<s&box project>" [--gmod "<GarrysMod>"] [--sbox "<s&box>"]
-        [--workshop "<steamapps/workshop/content/4000>"] [--cache <folder>] [--content <extra folder>]
-        [--color-correction] [--reindex] [--out report.txt]
+1. Drag the map's `.bsp` onto `MapPorter.exe`. You can also double-click `MapPorter.exe` and paste the path.
+2. Type `1` to convert.
+3. Pick your s&box project from the list, or paste its folder. MapPorter remembers it, so next time you can press Enter.
+4. Open the new scene in the s&box editor. It is in your project under `Assets/maps/<map name>/<map name>.scene`.
+   Let it finish loading. **The lighting looks patchy at this point, which is normal.**
+5. Close the scene **without saving it**, and convert the same map again.
+6. Restart s&box and open the scene again. The lighting is now right.
 
-- `--color-correction` applies the map's colour correction, as GMod does with that video setting on. It is off by default.
-- `--reindex` re-reads your GMod files after you add or remove content.
+If the map came with its own `materials`, `models` or `sound` folders, keep them next to the `maps` folder:
 
-## Folders
+    my_map/
+        maps/my_map.bsp
+        materials/...
+        models/...
+        sound/...
 
-- `_cache`: workshop content it has already unpacked. Keep it, it saves time.
-- `_test`: older versions.
-- `src`: the C# (.NET 8) source. `DESIGN.md` explains how each part works and why.
+MapPorter looks in the folder above `maps` for anything the map needs. You can drag the whole `my_map` folder onto the exe too.
 
-Build the exe with:
+## Why you convert twice
 
-    dotnet publish src -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:PublishTrimmed=true -p:EnableCompressionInSingleFile=true
+GMod's lighting is stored as a picture wrapped around the map (a lightmap). s&box decides for itself how that picture must be
+laid out, and only does so when it opens the map. So the first conversion gives s&box the map, s&box saves its layout when you
+open it, and the second conversion paints GMod's light into that layout.
+
+You need to do this once per map. Do it again if the lighting turns patchy after you convert with a newer MapPorter.
+
+## Command line
+
+    MapPorter.exe <command> <map.bsp or folder> [options]
+
+Put quotes around any path that contains a space or an `&`, such as `"C:\Users\You\Documents\s&box projects\my_project"`.
+If you leave out the command, MapPorter asks you what to do.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `bake` | Converts the map into your s&box project. This is choice 1 in the menu. |
+| `scan` | Changes nothing. Lists what the map needs, where each part was found, and what is missing. This is choice 2 in the menu. |
+| `props` | Converts models into s&box props with physics, without the map. Give it a folder with a `models` folder in it, or a `.bsp` to take every model that map uses. |
+| `pack` | Doesn't convert. Packs the map and the content it needs into one `.gma` in `garrysmod/addons`, for people who play it through s&box's own Garry's Mod mount. Players then do need Garry's Mod. |
+
+## Options
+
+### Where things are
+
+You only need these if MapPorter doesn't find something, or finds the wrong one.
+
+| Option | What it does | If you leave it out |
+|---|---|---|
+| `--project <folder>` | The s&box project to write to: the folder with the `.sbproj` file in it. Used by `bake` and `props`. | It asks. When you give a command, it uses the last project you picked, or your only project. |
+| `--gmod <folder>` | Your Garry's Mod install: the `GarrysMod` folder that contains `garrysmod`. | Found through Steam. |
+| `--sbox <folder>` | Your s&box install: the folder with `sbox-dev.exe`. MapPorter reads the saved lightmap layout from it. | Found through Steam. |
+| `--workshop <folder>` | The folder with your GMod Workshop addons, normally `steamapps/workshop/content/4000`. | Taken from the Steam library Garry's Mod is in. |
+
+### Extra content
+
+| Option | What it does | If you leave it out |
+|---|---|---|
+| `--content <folder>` | Also looks for materials, models and sounds in this folder, such as an extracted content pack. Use it more than once for several folders. These come before Workshop addons and Garry's Mod's own files. | Only the map, its folder, your Workshop addons and Garry's Mod are searched. |
+| `--no-workshop` | Ignores your Workshop addons. This is faster, and shows what the map needs without them. | Workshop addons are used. |
+| `--cache <folder>` | Where older Workshop addons are unpacked. Keep the folder, because it saves time on the next run. | `workshop_cache` next to the exe. |
+| `--reindex` | Reads Garry's Mod's file list again. Use it after you add or remove something in Garry's Mod. | The saved list from the last run is used. |
+
+### How the map looks
+
+These are for `bake`.
+
+| Option | What it does | If you leave it out |
+|---|---|---|
+| `--color-correction` | Applies the map's own colour grading, as Garry's Mod does when its colour correction video setting is on. | Off, and the colours stay plain. |
+| `--no-normal-flip` | Leaves the green channel of normal maps as it is. Try it if bumps look like dents. | The channel is flipped, because Source and s&box read it in opposite ways. |
+| `--lightmap-uvs <file>` | Uses this saved lightmap layout file (`mapporter_lm_<map>.txt`) instead of looking for it. | The newest one in s&box's `data` folder is used. |
+
+### Choosing maps and saving a report
+
+| Option | What it does | If you leave it out |
+|---|---|---|
+| `--map <text>` | When you give a folder with several maps, only takes the ones with this text in their name. | Every map in the folder. |
+| `--out <file>` | Saves everything MapPorter reports to a text file. | With the menu, it goes to `last_report.txt` next to the exe. |
+| `--dry-run` | For `pack`: shows what would be packed, and writes nothing. | The `.gma` is written. |
+| `--help` | Shows a short list of the options. | |
+
+### Only for `props`
+
+`props` also writes a `.proplist` file in `Assets/content/proplists`. It is a plain JSON list of the converted props, which your
+own gamemode can read to fill a spawn menu. More than 60 props are split into one list per folder.
+
+| Option | What it does | If you leave it out |
+|---|---|---|
+| `--valve <include, skip or only>` | What to do with Valve's and Garry's Mod's own models: take them too, leave them out, or take nothing else. | `include` |
+| `--exclude <path>` | Leaves out models whose path starts with this, such as `models/props_c17/`. Use it more than once for several paths. | Nothing is left out. |
+| `--list-id <id>` | The list's file name and id. | Made from the folder or map name. |
+| `--list-name <name>` | The name shown for the list. | The folder or map name. |
+| `--sort <number>` | Where the list comes among the others. Lower comes first. | `100` |
+
+## Examples
+
+The examples use a made-up map and folders. Replace them with your own.
+
+Convert a map. Run the same line again after you have opened the scene once:
+
+    MapPorter.exe bake "C:\Maps\gm_example\maps\gm_example.bsp" --project "C:\Users\You\Documents\s&box projects\my_project"
+
+See what a map is missing before you convert it, and save the list:
+
+    MapPorter.exe scan "C:\Maps\gm_example\maps\gm_example.bsp" --out "C:\Maps\gm_example_report.txt"
+
+Convert a map that uses two content packs you extracted yourself:
+
+    MapPorter.exe bake "C:\Maps\gm_example\maps\gm_example.bsp" --content "C:\Maps\prop_pack" --content "C:\Maps\texture_pack"
+
+Convert only the night version from a folder with several maps, with its colour grading:
+
+    MapPorter.exe bake "C:\Maps\gm_example" --map night --color-correction
+
+Say where the games are, if MapPorter can't find them:
+
+    MapPorter.exe bake "C:\Maps\gm_example\maps\gm_example.bsp" --gmod "D:\Games\GarrysMod" --sbox "D:\Games\sbox"
+
+Turn a folder of models into props, without Valve's models:
+
+    MapPorter.exe props "C:\Maps\prop_pack" --valve skip --list-name "My props"
+
+Check what `pack` would put in the `.gma`:
+
+    MapPorter.exe pack "C:\Maps\gm_example\maps\gm_example.bsp" --dry-run
+
+## What gets converted
+
+- **World:** brushes, displacements (terrain), overlays, decals, collision and the 3D skybox.
+- **Lighting:** the map's own lightmaps, the light on props, players and moving objects, fog, and lights that switch on and off.
+- **Materials and models:** textures, normal maps, reflections, glowing and see-through surfaces, scrolling textures, skins and
+  model animations.
+- **Things that work:** doors, lifts, buttons, triggers, trains, ladders, teleports and most map logic.
+- **Water:** becomes s&box's own water, so you can swim in it.
+- **Sound:** ambient sounds, door sounds and soundscapes.
+
+Not everything has an equivalent yet. Particle effects such as steam, sparks, embers and rain are left out, and so are NPC
+navigation points. Each conversion ends with a list called "Entities not converted yet". Lua scripts and gamemodes aren't
+converted either.
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| The lighting is patchy | Open the scene in s&box, let it load, and convert again. The report should then say `lightmap layout from s&box`. If it says `lightmap layout predicted`, MapPorter didn't find s&box's file: pass `--sbox`. |
+| Pink or missing textures, missing models | Run `scan`. It lists what is missing and where it is used. Subscribe to the addons the map needs, or pass their folder with `--content`. |
+| You added an addon and nothing changed | Garry's Mod may not have downloaded it yet. If it is in Garry's Mod's own folder, use `--reindex`. |
+| Your changes to the scene are gone | A new conversion overwrites the map's scene. Keep your own changes in a separate scene or prefab. |
+| s&box still shows the old version | Restart s&box without saving the open scene, because saving puts the old version back. |
 
 ## Before you publish a converted map
 
 MapPorter only converts files you already have. It gives you no rights to them: maps, models, textures and sounds still
 belong to the people who made them. Get their permission before you publish or share a converted map.
 
-MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunch or Valve. Garry's Mod and s&box belong to
-Facepunch Studios, and Source to Valve. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## Build it yourself
+
+You need the [.NET 8 SDK](https://dotnet.microsoft.com/download). Run this in the repository's folder:
+
+    dotnet publish src -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:PublishTrimmed=true -p:EnableCompressionInSingleFile=true
+
+`src` holds the source, and `src/sbox` the scripts MapPorter copies into your project. [DESIGN.md](DESIGN.md) explains how each
+part works and why.
 
 ## Licence
 
 MapPorter's own code is under the [MIT licence](LICENSE). That licence doesn't cover other people's work: the parts that
 follow Valve's Source SDK stay under Valve's Source 1 SDK licence, which only allows sharing them free of charge. Read
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before you use MapPorter's code in anything paid.
+
+Garry's Mod and s&box belong to Facepunch Studios, and Source to Valve.

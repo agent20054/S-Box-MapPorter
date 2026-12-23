@@ -1,9 +1,9 @@
 using MapPorter;
 
-// MapPorter: get Garry's Mod maps working in s&box through its official GMod mount.
-//   MapPorter.exe                               interactive: paste or drag a path, pick scan or pack
-//   MapPorter.exe <bsp|folder>                  same, with the path given (drag & drop onto the exe)
-//   MapPorter.exe scan|pack <bsp|folder> [--gmod <path>] [--content <folder>]... [--map <name>] [--dry-run] [--reindex] [--out <file>]
+// MapPorter: turns Garry's Mod maps into native s&box maps.
+//   MapPorter.exe                          interactive: paste or drag a path, pick convert or scan
+//   MapPorter.exe <bsp|folder>             same, with the path given (drag & drop onto the exe)
+//   MapPorter.exe bake|scan|props|pack <bsp|folder> [options]     README.md explains every option
 
 var argsList = args.ToList();
 string? command = null, target = null, gmod = null, outFile = null, mapFilter = null, project = null, sboxDir = null, lmUvs = null, workshopDir = null, cacheDir = null;
@@ -39,14 +39,14 @@ for ( var i = 0; i < argsList.Count; i++ )
 		case "--sort": propOpt.SortOrder = int.Parse( Next() ); break;
 		case "--reindex": reindex = true; break;
 		case "-h" or "--help" or "/?":
-			Console.WriteLine( "MapPorter scan|pack <map.bsp or folder> [--gmod <GarrysMod folder>] [--content <extra folder>] [--map <name filter>] [--dry-run] [--reindex] [--out <report.txt>]" );
+			Console.WriteLine( Help );
 			return 0;
 		default: target = a; break;
 	}
 }
 
 if ( args.Length == 2 && args[0] == "debug" ) { DebugTool.Run( args[1] ); return 0; }
-Console.WriteLine( "MapPorter: Garry's Mod maps -> s&box (GMod mount)" );
+Console.WriteLine( "MapPorter: Garry's Mod maps -> native s&box maps" );
 Console.WriteLine();
 if ( target is null )
 {
@@ -79,9 +79,16 @@ else Console.WriteLine( $"Garry's Mod: {gmod}" );
 
 if ( command is "bake" or "props" )
 {
-	project ??= Path.Combine( Environment.GetFolderPath( Environment.SpecialFolder.MyDocuments ), "s&box projects", "my_project" );
+	project ??= SboxInstall.ChooseProject( interactive );
+	if ( project is null ) { Console.WriteLine( "Which s&box project? Pass --project \"<folder with the .sbproj>\"." ); return Pause( 1 ); }
 	if ( !Directory.Exists( project ) ) { Console.WriteLine( $"s&box project not found: {project}. Pass --project \"<folder with the .sbproj>\"." ); return Pause( 1 ); }
 	Console.WriteLine( $"s&box project: {project}" );
+}
+if ( command == "bake" )
+{
+	// s&box's data folder holds the lightmap layout it saved when the map was first opened
+	sboxDir ??= SboxInstall.Find( gmod );
+	Console.WriteLine( sboxDir is null ? "Couldn't find s&box: pass --sbox \"<s&box folder>\", or the lighting stays patchy." : $"s&box: {sboxDir}" );
 }
 
 var lines = new List<string>();
@@ -175,4 +182,25 @@ int Pause( int code )
 		Console.ReadLine();
 	}
 	return code;
+}
+
+partial class Program
+{
+	const string Help = """
+		MapPorter bake|scan|props|pack <map.bsp or folder> [options]
+
+		  bake    convert to a native s&box map      scan   list what the map needs and what is missing
+		  props   turn models into s&box props       pack   pack the map into a .gma for s&box's GMod mount
+
+		  --project <folder>    s&box project to write to        --gmod <folder>      Garry's Mod install
+		  --sbox <folder>       s&box install                    --workshop <folder>  workshop addons (content/4000)
+		  --no-workshop         ignore workshop addons           --content <folder>   extra GMod content (repeatable)
+		  --cache <folder>      where addons are unpacked        --map <text>         only maps with this in their name
+		  --reindex             re-read Garry's Mod's files      --out <file>         save the report
+		  --color-correction    apply the map's colour grading   --no-normal-flip     leave normal maps as they are
+		  --lightmap-uvs <file> use this lightmap layout file    --dry-run            pack: show, don't write
+		  props: --valve include|skip|only  --exclude <path>  --list-id <id>  --list-name <name>  --sort <number>
+
+		README.md explains each one with examples.
+		""";
 }

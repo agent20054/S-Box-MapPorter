@@ -378,7 +378,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 				Line( sb, "TextureSelfIllumMask", Tex( "$selfillummask", "" ) ?? Tex( "$basetexture", "_selfillum", alphaAsMask: true ) ?? "materials/default/default_color.tga" );
 			}
 			// Source detail textures: mod2x ($detailblendmode 0) matches s&box's Mod2X detail mode
-			// off for now: materials with s&box's detail feature drew nothing in the editor (gm_vexten test)
+			// off for now: materials with s&box's detail feature drew nothing in the editor
 			if ( DetailTextures && kv.TryGetValue( "$detail", out _ ) && kv.GetValueOrDefault( "$detailblendmode", "0" ).Trim() == "0" && Tex( "$detail", "" ) is { } det )
 			{
 				sb.AppendLine( "\tF_DETAIL_TEXTURE 1" );

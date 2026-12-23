@@ -5,7 +5,7 @@ files (BSP, VMT/VTF, MDL, sounds) or reproduces what the Source engine does with
 A rule that guesses ("hide what lands here", "scale by x") is a bug to replace, even if it fixes a symptom.
 
 Source lives in `src/` (C# tool) and `src/sbox/*.csx` (runtime scripts copied into the
-s&box project's `Assets/scripts/mapporter/`). Maps done: gm_vexten, rp_coruscantbelow. In progress: rp_republic_base.
+s&box project's `Assets/scripts/mapporter/`).
 
 ## Pipeline (bake)
 1. Content: GMod install + `--content` folders + `--workshop` addons (GMA read in place, cached).
@@ -157,3 +157,8 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
   translucent materials write no depth, so a hollow building stand-in would sort wrongly if it always used them.
   The copy shares its mesh's `LightmapOffset`, so a saved lightmap layout stays valid.
 - Brush entities with a render mode and `renderamt` below 255 use the see-through twins directly.
+
+## v124 (2026-12-23): works on any PC
+- The project is asked for (and remembered in `last_project.txt`) instead of a fixed folder name.
+- s&box is found through Steam's library list. Before, only `--sbox` gave MapPorter the saved lightmap layout, so a map
+  converted from the menu never got past the patchy first lighting.

@@ -201,12 +201,7 @@ static class GmodInstall
 
 	public static string? Find()
 	{
-		var candidates = new List<string> { @"C:\Program Files (x86)\Steam\steamapps\common\GarrysMod" };
-		foreach ( var drive in DriveInfo.GetDrives().Where( d => d.IsReady ) )
-		{
-			candidates.Add( System.IO.Path.Combine( drive.RootDirectory.FullName, "SteamLibrary", "steamapps", "common", "GarrysMod" ) );
-			candidates.Add( System.IO.Path.Combine( drive.RootDirectory.FullName, "Steam", "steamapps", "common", "GarrysMod" ) );
-		}
+		var candidates = SteamLibraries.Common().Select( c => System.IO.Path.Combine( c, "GarrysMod" ) );
 		return candidates.FirstOrDefault( c => File.Exists( System.IO.Path.Combine( c, "garrysmod", "garrysmod_dir.vpk" ) ) );
 	}
 
@@ -351,5 +346,68 @@ static class WorkshopContent
 			decoder.Code( input, output, input.Length - 13, size, null );
 		}
 		File.Move( tmp, dst, true );
+	}
+}
+
+/// <summary>Where Steam keeps its games on this PC.</summary>
+static class SteamLibraries
+{
+	/// <summary>Every steamapps/common folder: Steam's own list of libraries, then the usual places on each drive.</summary>
+	public static IEnumerable<string> Common()
+	{
+		var roots = new List<string>
+		{
+			System.IO.Path.Combine( Environment.GetFolderPath( Environment.SpecialFolder.ProgramFilesX86 ), "Steam" ),
+			System.IO.Path.Combine( Environment.GetFolderPath( Environment.SpecialFolder.UserProfile ), ".steam", "steam" ),
+		};
+		foreach ( var drive in DriveInfo.GetDrives().Where( d => d.IsReady ) )
+			foreach ( var name in new[] { "SteamLibrary", "Steam" } )
+				roots.Add( System.IO.Path.Combine( drive.RootDirectory.FullName, name ) );
+		foreach ( var root in roots.ToList() )
+		{
+			var list = System.IO.Path.Combine( root, "steamapps", "libraryfolders.vdf" );
+			try
+			{
+				if ( File.Exists( list ) )
+					foreach ( Match m in Regex.Matches( File.ReadAllText( list ), "\"path\"\\s+\"([^\"]+)\"" ) )
+						roots.Add( m.Groups[1].Value.Replace( "\\\\", "\\" ) );
+			}
+			catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException ) { }
+		}
+		return roots.Select( r => System.IO.Path.Combine( r, "steamapps", "common" ) ).Distinct( StringComparer.OrdinalIgnoreCase ).Where( Directory.Exists );
+	}
+}
+
+/// <summary>The s&box install and the projects made with it.</summary>
+static class SboxInstall
+{
+	public static string? Find( string? gmodRoot )
+	{
+		var commons = SteamLibraries.Common().ToList();
+		// most people have both games in the same library
+		if ( gmodRoot is not null && System.IO.Path.GetDirectoryName( System.IO.Path.GetFullPath( gmodRoot ).TrimEnd( '/', '\\' ) ) is { } beside ) commons.Insert( 0, beside );
+		return commons.Select( c => System.IO.Path.Combine( c, "sbox" ) ).FirstOrDefault( c => File.Exists( System.IO.Path.Combine( c, "sbox-dev.exe" ) ) );
+	}
+
+	/// <summary>The project to write to when none was given: the last one used, or one picked from Documents/s&box projects.</summary>
+	public static string? ChooseProject( bool ask )
+	{
+		var memory = System.IO.Path.Combine( AppContext.BaseDirectory, "last_project.txt" );
+		var last = File.Exists( memory ) ? File.ReadAllText( memory ).Trim() : "";
+		if ( !Directory.Exists( last ) ) last = "";
+		var home = System.IO.Path.Combine( Environment.GetFolderPath( Environment.SpecialFolder.MyDocuments ), "s&box projects" );
+		var found = Directory.Exists( home )
+			? Directory.EnumerateDirectories( home ).Where( d => Directory.EnumerateFiles( d, "*.sbproj" ).Any() ).Order( StringComparer.OrdinalIgnoreCase ).ToList() : [];
+		if ( !ask ) return last.Length > 0 ? last : found.Count == 1 ? found[0] : null;
+
+		Console.WriteLine( "Which s&box project should the map go into?" );
+		for ( var i = 0; i < found.Count; i++ ) Console.WriteLine( $"  {i + 1,3}. {System.IO.Path.GetFileName( found[i] )}" );
+		Console.Write( (found.Count > 0 ? "A number, or the path" : "Path") + " of the project's folder" + (last.Length > 0 ? $" (Enter for {System.IO.Path.GetFileName( last )})" : "") + ": " );
+		var answer = Console.ReadLine()?.Trim().Trim( '"' ) ?? "";
+		var project = answer.Length == 0 ? last : int.TryParse( answer, out var pick ) && pick >= 1 && pick <= found.Count ? found[pick - 1] : answer;
+		if ( project.Length == 0 ) return null;
+		try { if ( Directory.Exists( project ) ) File.WriteAllText( memory, project ); }
+		catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException ) { }
+		return project;
 	}
 }

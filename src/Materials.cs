@@ -181,14 +181,11 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		var cheap = On( "$forcecheap" );
 		var opaque = cheap || !kv.ContainsKey( "$refracttexture" );
 		var fog = kv.GetValueOrDefault( "$fogcolor", "{40 60 70}" );
-		var surface = ColorVec( fog );
-		if ( cheap && !gmodHdr )
-		{
-			// on an LDR map WaterCheap_ps2x.fxc takes $fogcolor as linear light, which comes out much lighter than its RGB
-			var rgb = Regex.Matches( surface, @"\d+\.\d+" ).Take( 3 ).Select( x => float.Parse( x.Value, CultureInfo.InvariantCulture ) )
-				.Select( c => c <= 0.0031308f ? c * 12.92f : 1.055f * MathF.Pow( c, 1 / 2.4f ) - 0.055f ).ToArray();
-			surface = string.Create( CultureInfo.InvariantCulture, $"[{rgb[0]:0.000000} {rgb[1]:0.000000} {rgb[2]:0.000000} 0.000000]" );
-		}
+		// water.shader takes SurfaceColor as linear light (s&box's other shaders convert their colours themselves). Source converts
+		// $fogcolor from gamma, except for cheap water on an LDR map, where WaterCheap_ps2x.fxc uses its RGB as linear light.
+		var rgb = Regex.Matches( ColorVec( fog ), @"\d+\.\d+" ).Take( 3 ).Select( x => float.Parse( x.Value, CultureInfo.InvariantCulture ) )
+			.Select( c => cheap && !gmodHdr ? c : MathF.Pow( c, 2.2f ) ).ToArray();
+		var surface = string.Create( CultureInfo.InvariantCulture, $"[{rgb[0]:0.000000} {rgb[1]:0.000000} {rgb[2]:0.000000} 0.000000]" );
 		var start = Math.Max( 0, Num( kv.GetValueOrDefault( "$fogstart" ), 0 ) );
 		var end = Math.Max( start + 1, Num( kv.GetValueOrDefault( "$fogend" ), 128 ) );
 
@@ -200,7 +197,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 
 		var target = $"materials/{material}_{tile:0}{(gmodHdr ? "_hdr" : "")}.water.vmat";
 		var sb = new StringBuilder();
-		sb.AppendLine( "// Converted from Source material by MapPorter (water v1)" );
+		sb.AppendLine( "// Converted from Source material by MapPorter (water v2)" );
 		sb.AppendLine( $"// source: materials/{material}.vmt ({vmt.Shader})" );
 		sb.AppendLine( "Layer0" );
 		sb.AppendLine( "{" );

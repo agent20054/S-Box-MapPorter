@@ -143,3 +143,8 @@ now made again.
   scene now has a lightmap of its own from the same vrad data (<map>_skybox_lightmap, 2048) and a layout probe of its own
   (mapporter_lm_<map>_skybox.txt): open the map once, then bake again. gm_vexten median light: map 1.06, skybox 1.14.
 - **3D skybox fog**: s&box gives the skybox the map's fog, scaled. A sky_camera with different fog gets Skybox3D.FogOverride.
+
+## v122 (2026-12-22): water colour
+water.shader uses SurfaceColor and UndersideColor as linear light, where standard.vfx converts g_vColorTint in the shader
+(SrgbGammaToLinear). v121 wrote them as gamma, so water was about 3 times too bright and looked milky. Now linear: $fogcolor's
+RGB as it is for cheap water on LDR maps, else converted with 2.2. Slime pools on rp_coruscantbelow are 12 to 40 units deep.

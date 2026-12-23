@@ -291,7 +291,7 @@ static class LightmapWriter
 		return string.Join( "|", k );
 	}
 
-	public static string Write( GmodLighting gm, List<LightmapMesh> meshes, JsonObject lightmapSettings, string projectRoot, string mapName, Action<string> log, string? engineUvsPath = null )
+	public static string Write( GmodLighting gm, List<LightmapMesh> meshes, JsonObject lightmapSettings, string projectRoot, string mapName, Action<string> log, string? engineUvsPath = null, int maxSize = MaxSize, string? folder = null )
 	{
 		var engineUvs = engineUvsPath is not null && File.Exists( engineUvsPath ) ? ReadEngineUvs( engineUvsPath ) : null;
 		int engineMeshes = 0, engineTris = 0, predictedTris = 0;
@@ -334,11 +334,11 @@ static class LightmapWriter
 		{
 			var mid = MathF.Sqrt( lo * hi );
 			var s = Fit( mid, out _ );
-			if ( s.X <= MaxSize && s.Y <= MaxSize ) hi = mid; else lo = mid;
+			if ( s.X <= maxSize && s.Y <= maxSize ) hi = mid; else lo = mid;
 		}
 		var luxelSize = hi;
 		var atlas = Fit( luxelSize, out var meshOffsets );
-		int w = MaxSize, h = MaxSize;
+		int w = maxSize, h = maxSize;
 		log( $"  lightmap: {meshes.Count} meshes, luxel {luxelSize:0.##} units, {atlas.X}x{atlas.Y} of {w}x{h}{(gm.Hdr ? ", HDR" : "")}" );
 
 		var color = new Vector3[w * h];
@@ -446,7 +446,7 @@ static class LightmapWriter
 		else log( "  lightmap layout predicted: open the scene in s&box once, then bake again to use s&box's own layout" );
 		if ( dump is not null ) File.WriteAllText( dumpPath!, dump.ToString() );
 
-		var dirRel = $"maps/{mapName}/{mapName}_lightmap";
+		var dirRel = $"maps/{folder ?? mapName}/{mapName}_lightmap";
 		var dir = Path.Combine( projectRoot, "Assets", dirRel );
 		Directory.CreateDirectory( dir );
 		WritePfm( Path.Combine( dir, "irradiance.pfm" ), color, w, h );

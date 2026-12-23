@@ -44,8 +44,31 @@ static class Scanner
 		var root = KvNode.Parse( text );
 		var shaderNode = root.Children.FirstOrDefault( c => c.Children.Count > 0 || c.Value is null );
 		if ( shaderNode is null ) return ("", kv);
+		// values the engine only takes on some hardware win over the plain ones: a ">=DX90" block, and "srgb?$key" (blending in
+		// linear space). Any PC that runs GMod today has both. "hdr?" and "ldr?" depend on the map and are left out.
+		void Conditional( string key, string value )
+		{
+			kv[key] = value;
+			kv["mapporter_conditional"] = "1";
+		}
+		void Scroll( KvNode proxies )
+		{
+			foreach ( var p in proxies.Children )
+				if ( p.Key.Equals( "TextureScroll", StringComparison.OrdinalIgnoreCase ) && p.Get( "texturescrollvar" ) is { } sv
+					&& sv.Equals( "$bumptransform", StringComparison.OrdinalIgnoreCase ) && p.Get( "texturescrollrate" ) is { } rate )
+					kv["mapporter_bumpscroll"] = rate;
+		}
 		foreach ( var c in shaderNode.Children )
 		{
+			if ( c.Key.Equals( "proxies", StringComparison.OrdinalIgnoreCase ) ) { Scroll( c ); continue; }
+			if ( c.Value is null && Regex.IsMatch( c.Key, @"^>=?\s*dx(8|9)\d*(_20b)?$", RegexOptions.IgnoreCase ) )
+			{
+				foreach ( var r in c.Children )
+					if ( r.Value is not null ) Conditional( r.Key.ToLowerInvariant(), r.Value );
+					else if ( r.Key.Equals( "proxies", StringComparison.OrdinalIgnoreCase ) ) Scroll( r );
+				continue;
+			}
+			if ( c.Value is not null && c.Key.StartsWith( "srgb?", StringComparison.OrdinalIgnoreCase ) ) { Conditional( c.Key[5..].ToLowerInvariant(), c.Value ); continue; }
 			if ( c.Value is not null ) kv.TryAdd( c.Key.ToLowerInvariant(), c.Value );
 			else if ( c.Key.Equals( "replace", StringComparison.OrdinalIgnoreCase ) || c.Key.Equals( "insert", StringComparison.OrdinalIgnoreCase ) )
 				foreach ( var r in c.Children ) if ( r.Value is not null ) kv[r.Key.ToLowerInvariant()] = r.Value;

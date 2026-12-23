@@ -157,6 +157,82 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		return (shader, kv);
 	}
 
+	/// <summary>A Source water material as s&box's own water: the .vmat, and the fog a swimmer sees.</summary>
+	public sealed record WaterLook( string Vmat, float FogStart, float FogEnd );
+
+	/// <summary>Whether a face with this material is a water or slime level (vbsp's %compilewater and %compileslime), or the
+	/// underside vbsp adds to one.</summary>
+	public bool IsWaterLevel( string material ) => LoadVmt( Paths.Norm( material ) ) is { } v
+		&& (v.Shader.StartsWith( "water" ) || v.Kv.GetValueOrDefault( "%compilewater" ) == "1" || v.Kv.GetValueOrDefault( "%compileslime" ) == "1");
+
+	/// <summary>s&box's water material for a material of Source's Water shader; null for anything else.
+	/// tileSize: how many units of the world the texture covers. gmodHdr: whether GMod draws this map in HDR.</summary>
+	public WaterLook? WaterSurface( string material, float tileSize, bool gmodHdr )
+	{
+		material = Paths.Norm( material );
+		if ( LoadVmt( material ) is not { } vmt || !vmt.Shader.StartsWith( "water" ) ) return null;
+		var kv = vmt.Kv;
+		static float Num( string? s, float d ) => s is not null && Regex.Match( s, @"-?\d*\.?\d+" ) is { Success: true } x ? float.Parse( x.Value, CultureInfo.InvariantCulture ) : d;
+		bool On( string k ) => Num( kv.GetValueOrDefault( k ), 0 ) != 0;
+		static string N( float v ) => v.ToString( "0.######", CultureInfo.InvariantCulture );
+
+		// "cheap" water, and water without a refraction texture, is opaque: its fog colour under a reflection. Otherwise the
+		// world shows through, fading into the fog colour with depth.
+		var cheap = On( "$forcecheap" );
+		var opaque = cheap || !kv.ContainsKey( "$refracttexture" );
+		var fog = kv.GetValueOrDefault( "$fogcolor", "{40 60 70}" );
+		var surface = ColorVec( fog );
+		if ( cheap && !gmodHdr )
+		{
+			// on an LDR map WaterCheap_ps2x.fxc takes $fogcolor as linear light, which comes out much lighter than its RGB
+			var rgb = Regex.Matches( surface, @"\d+\.\d+" ).Take( 3 ).Select( x => float.Parse( x.Value, CultureInfo.InvariantCulture ) )
+				.Select( c => c <= 0.0031308f ? c * 12.92f : 1.055f * MathF.Pow( c, 1 / 2.4f ) - 0.055f ).ToArray();
+			surface = string.Create( CultureInfo.InvariantCulture, $"[{rgb[0]:0.000000} {rgb[1]:0.000000} {rgb[2]:0.000000} 0.000000]" );
+		}
+		var start = Math.Max( 0, Num( kv.GetValueOrDefault( "$fogstart" ), 0 ) );
+		var end = Math.Max( start + 1, Num( kv.GetValueOrDefault( "$fogend" ), 128 ) );
+
+		var scale = Num( kv.GetValueOrDefault( "$scale" ), 1 );
+		var tile = Math.Clamp( tileSize / (scale > 0 ? scale : 1), 1, 4096 );
+		// Source scrolls the normal map in textures a second, s&box's layers cover speed / sqrt( tile ) a second
+		var scroll = MathF.Max( MathF.Abs( Num( kv.GetValueOrDefault( "$scroll1" ), 0 ) ), MathF.Abs( Num( kv.GetValueOrDefault( "mapporter_bumpscroll" ), 0 ) ) );
+		var speed = scroll > 0 ? Math.Clamp( scroll * MathF.Sqrt( tile ), 0, 10 ) : 1;
+
+		var target = $"materials/{material}_{tile:0}{(gmodHdr ? "_hdr" : "")}.water.vmat";
+		var sb = new StringBuilder();
+		sb.AppendLine( "// Converted from Source material by MapPorter (water v1)" );
+		sb.AppendLine( $"// source: materials/{material}.vmt ({vmt.Shader})" );
+		sb.AppendLine( "Layer0" );
+		sb.AppendLine( "{" );
+		sb.AppendLine( "\tshader \"shaders/water.shader\"" );
+		sb.AppendLine( "\tF_CAUSTICS 0" );
+		if ( kv.TryGetValue( "$normalmap", out var nm ) && nm.Length > 0 && Texture( nm, "", true, false ) is { } normal ) Line( sb, "DetailNormal", normal );
+		else Line( sb, "DetailNormal", "textures/water/waternormals01.png" );
+		Line( sb, "DetailScale", N( tile ) );
+		Line( sb, "DetailSpeed", N( speed ) );
+		// water.shader scales a normal's slope by 0.3 x strength over two samples; Source uses the slope as it is (2 x)
+		Line( sb, "DetailStrength", "3.333" );
+		Line( sb, "g_bFogEnabled", "1" );
+		Line( sb, "g_fRoughness", "0" );
+		Line( sb, "RefractionStrength", "1" );
+		Line( sb, "Opacity", opaque ? "1" : "0" );
+		Line( sb, "SurfaceColor", surface );
+		Line( sb, "UndersideColor", surface );
+		Line( sb, "UndersideOpacity", "0" );
+		Line( sb, "WaterFogColor", ColorVec( fog ) );
+		Line( sb, "WaterFogDepthCurve", "1" );
+		Line( sb, "WaterFogDepthRange", $"[{N( start )} {N( end )}]" );
+		sb.AppendLine( "}" );
+		var path = Path.Combine( assetsRoot, target );
+		if ( !File.Exists( path ) || File.ReadAllText( path ) != sb.ToString() )
+		{
+			Directory.CreateDirectory( Path.GetDirectoryName( path )! );
+			File.WriteAllText( path, sb.ToString() );
+			MaterialsWritten++;
+		}
+		return new( target, start, end );
+	}
+
 	string Convert( string material )
 	{
 		if ( ToolMaterials.TryGetValue( material, out var tool ) ) return tool;
@@ -185,7 +261,8 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		if ( kv.TryGetValue( "%compilesky", out var sk ) && sk == "1" ) return "materials/tools/toolsskybox.vmat";
 
 		var outPath = Path.Combine( assetsRoot, target );
-		const string Marker = "// Converted from Source material by MapPorter (materials v14)";
+		// v15 only changed materials with values for some hardware only (">=DX90" blocks, "srgb?" keys)
+		var Marker = $"// Converted from Source material by MapPorter (materials v{(kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
 		// v12 only changed $additive materials (they now also declare F_TRANSLUCENT), so v11 files of other materials still stand
 		var additiveMat = kv.TryGetValue( "$additive", out var addv ) && addv.Trim() is not ("" or "0");
 		// still good if it's from this version, from the file GMod uses, and none of its textures has gone missing
@@ -240,7 +317,8 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		}
 		else if ( shader is "water" )
 		{
-			// s&box has no Source-style water shader on meshes: a dark, glossy, translucent surface stands in (phase 4: real water)
+			// s&box has no Source-style water shader on meshes: a dark, glossy, translucent surface stands in for
+			// water that isn't a flat level (see WaterSurface for s&box's own water)
 			sb.AppendLine( "\tshader \"standard.vfx\"" );
 			sb.AppendLine( "\tF_TRANSLUCENT 1" );
 			Line( sb, "TextureColor", "materials/default/default_color.tga" );

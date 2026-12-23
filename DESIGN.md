@@ -130,3 +130,16 @@ Textures are written whole and then renamed, so a convert that is stopped can't 
 ## v120 (2026-12-22): materials whose textures are missing
 A material from the current version was kept even when one of its textures no longer existed, so s&box failed to compile it. It is
 now made again.
+
+## v121 (2026-12-22): water, and the 3D skybox's lighting
+- **Water** (contents 0x20 brushes whose top uses Source's Water shader) becomes s&box's WaterBody, one per brush, sized from the
+  brush's top and depth (LevelRectangles: strips when it isn't a rectangle). The compiled water faces (top and $bottommaterial
+  underside) are left out. The material is a shaders/water.shader .vmat from the VMT: $fogcolor, $fogstart/$fogend, $normalmap, texture size, scroll.
+  $forcecheap water is opaque, as in WaterCheap_ps2x.fxc; on LDR maps that shader takes $fogcolor as linear, so it is converted.
+  $reflecttint and a custom $envmap have no equivalent: the water reflects the scene and the sky.
+- **Slime** (0x10) was solid. It keeps its own opaque surface and gets a trigger tagged water, which s&box's swimming uses.
+- **VMT values for some hardware**: ">=DX90" blocks and "srgb?$key" keys were ignored (slime came out untextured). Those materials are marked v15.
+- **3D skybox lighting**: it had realtime sun and the map's ambient next to a map lit by vrad, so the map's edge showed. The skybox
+  scene now has a lightmap of its own from the same vrad data (<map>_skybox_lightmap, 2048) and a layout probe of its own
+  (mapporter_lm_<map>_skybox.txt): open the map once, then bake again. gm_vexten median light: map 1.06, skybox 1.14.
+- **3D skybox fog**: s&box gives the skybox the map's fog, scaled. A sky_camera with different fog gets Skybox3D.FogOverride.

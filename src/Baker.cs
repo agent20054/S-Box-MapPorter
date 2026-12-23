@@ -257,7 +257,7 @@ static class Baker
 			polys.RemoveAll( p => p.PlaneIndex >= 0 && dispSides.Any( d => SamePlane( world.Planes[d.Plane], world.Planes[p.PlaneIndex] ) && d.Box.Contains( p.Center ) ) );
 			if ( polys.Count == 0 ) continue;
 			var inSky = skyBrushes.Contains( bi );
-			if ( inSky || (b.Contents & BspWorld.CONTENTS_WATER) != 0 ) continue; // no collision needed: water and the 3D skybox
+			if ( inSky || (b.Contents & (BspWorld.CONTENTS_WATER | BspWorld.CONTENTS_SLIME)) != 0 ) continue; // no collision needed: water, slime and the 3D skybox
 			// brushes overlap where the mapper let them; the game draws the compiled faces below, so brushes are only collision
 			// solid brushes also cast the shadows, as they block light in GMod's lighting compile; glass and grates don't
 			var opaque = (b.Contents & BspWorld.CONTENTS_SOLID) != 0 && (b.Contents & (BspWorld.CONTENTS_WINDOW | BspWorld.CONTENTS_GRATE)) == 0
@@ -274,6 +274,58 @@ static class Baker
 			brushCount++;
 		}
 		roots.Add( (JsonNode)worldGo );
+
+		// ---- water: every water brush becomes s&box's own water (WaterBody), with the brush's top as its level
+		var waterGo = GameObject( "Water", Vector3.Zero, Quaternion.Identity );
+		var waterLevels = new List<(float Z, Vector3 Mins, Vector3 Maxs)>();
+		int waterBodies = 0, waterTriggers = 0, waterOdd = 0;
+		foreach ( var bi in worldBrushes )
+		{
+			var b = world.Brushes[bi];
+			if ( (b.Contents & (BspWorld.CONTENTS_WATER | BspWorld.CONTENTS_SLIME)) == 0 ) continue;
+			var sides = BrushGeometry.Brush( world, bi, _ => true );
+			var top = sides.FirstOrDefault( p => p.PlaneIndex >= 0 && world.Planes[p.PlaneIndex].Normal.Z > 0.999f );
+			if ( top is null || top.Points.Count < 3 ) { waterOdd++; continue; }
+			var level = top.Points[0].Z;
+			var depth = MathF.Max( 1, level - sides.SelectMany( p => p.Points ).Min( p => p.Z ) );
+			var inSky = skyBrushes.Contains( bi );
+			var tile = MathF.Max( 1, top.Scale.X * top.TexWidth );
+			var look = mats.WaterSurface( top.Material, tile, gmLight?.Hdr ?? false );
+			if ( look is not null )
+				waterLevels.Add( (level, top.Points.Aggregate( Vector3.Min ), top.Points.Aggregate( Vector3.Max )) );
+			foreach ( var (centre, size, yaw) in LevelRectangles( top.Points ) )
+			{
+				var go = GameObject( $"water_{bi}", centre, FromAngles( 0, yaw, 0 ), look is null ? "water" : "" );
+				if ( look is not null )
+				{
+					AddComponent( go, Component( "Sandbox.WaterBody", ("Size", $"{F( size.X )},{F( size.Y )}"), ("Depth", depth), ("Material", look.Vmat), ("Ocean", false), ("Waves", false),
+						("Reflections", "ScreenSpace"), ("ReflectionEnvironment", "Sky"), ("Underwater", !inSky),
+						("UnderwaterFogNearDistance", look.FogStart), ("UnderwaterFogAttenuationDistance", MathF.Max( 1, (look.FogEnd - look.FogStart) * 0.63f )) ) );
+					waterBodies++;
+				}
+				else if ( !inSky )
+				{
+					// slime and the like keep their own opaque surface; players swim in anything tagged water
+					AddComponent( go, Component( "Sandbox.BoxCollider", ("Center", $"0,0,{F( -depth / 2 )}"), ("Scale", $"{F( size.X )},{F( size.Y )},{F( depth )}"), ("IsTrigger", true), ("Static", true) ) );
+					waterTriggers++;
+				}
+				else continue;
+				AddChild( inSky ? sky3d : waterGo, go );
+			}
+		}
+		if ( waterBodies + waterTriggers + waterOdd > 0 )
+		{
+			w( $"  water: {waterBodies} levels of s&box water" + (waterTriggers > 0 ? $", {waterTriggers} pools you can swim in with their own surface" : "") + (waterOdd > 0 ? $", {waterOdd} without a flat top left out" : "") );
+			roots.Add( (JsonNode)waterGo );
+		}
+		// the level's own compiled faces, top and underside, are replaced by the water
+		bool IsReplacedWater( Poly p, Vector3 normal )
+		{
+			if ( waterLevels.Count == 0 || MathF.Abs( normal.Z ) < 0.999f ) return false;
+			var c = p.Center;
+			return waterLevels.Any( l => MathF.Abs( c.Z - l.Z ) < 0.5f && c.X >= l.Mins.X - 1 && c.X <= l.Maxs.X + 1 && c.Y >= l.Mins.Y - 1 && c.Y <= l.Maxs.Y + 1 )
+				&& mats.IsWaterLevel( p.Material );
+		}
 
 		// ---- what the game draws of the world: the compiled faces, already cut where brushes overlap
 		var drawGo = GameObject( "World Faces", Vector3.Zero, Quaternion.Identity );
@@ -311,6 +363,7 @@ static class Baker
 			var poly = BrushGeometry.MakePoly( world, face.TexInfo, pts );
 			poly.PlaneIndex = face.Plane;
 			poly.LightFace = fi;
+			if ( IsReplacedWater( poly, faceNormal ) ) continue;
 			if ( Invisible( mats.Get( poly.Material ) ) ) continue;
 			var c = poly.Center;
 			var sky = InSky( c + world.Planes[face.Plane].Normal * 2 ) || InSky( c - world.Planes[face.Plane].Normal * 2 );
@@ -322,7 +375,7 @@ static class Baker
 		}
 		foreach ( var (key, list) in chunks )
 		{
-			var mb = new MeshBuilder { Separate = true, Triangulate = lightmapMeshes is not null && !key.Sky };
+			var mb = new MeshBuilder { Separate = true, Triangulate = lightmapMeshes is not null };
 			foreach ( var p in list ) mb.Add( p );
 			if ( mb.IsEmpty ) continue;
 			var center = mb.Center();
@@ -330,8 +383,8 @@ static class Baker
 			var go = GameObject( $"faces_{key.X}_{key.Y}_{key.Z}", center, Quaternion.Identity );
 			var faceComp = MeshComp( mb.ToJson( center, mats.Get ), "None", "On", true );
 			AddComponent( go, faceComp );
-			// the 3D skybox is drawn 16x up: in the shared lightmap it would take most of the space, so it keeps realtime light
-			if ( !key.Sky ) lightmapMeshes?.Add( new LightmapMesh( faceComp, 1, mb.LightTriangles( center ) ) );
+			// (the 3D skybox's meshes end up in a lightmap of their own, see the end)
+			lightmapMeshes?.Add( new LightmapMesh( faceComp, 1, mb.LightTriangles( center ) ) );
 			AddChild( key.Sky ? sky3d : drawGo, go );
 		}
 		roots.Add( (JsonNode)drawGo );
@@ -346,7 +399,7 @@ static class Baker
 			var inSky = InSky( dc + world.Planes[world.Faces[world.DispInfos[di].MapFace].Plane].Normal * 4 );
 			if ( inSky && SkyHidden( dc, world.Planes[world.Faces[world.DispInfos[di].MapFace].Plane].Normal ) ) continue;
 			if ( !inSky ) foreach ( var dp in polys ) Grow( dp.Points );
-			var go = BrushObject( $"displacement_{di}", polys, mats, inSky, lightmapScale: inSky ? 0 : 1 );
+			var go = BrushObject( $"displacement_{di}", polys, mats, inSky, lightmapScale: 1 );
 			if ( go is not null ) AddChild( inSky ? sky3d : dispGo, go );
 		}
 		roots.Add( (JsonNode)dispGo );
@@ -437,7 +490,7 @@ static class Baker
 			if ( cls is "light" or "light_spot" or "light_environment" or "light_dynamic" ) continue; // from the compiled light list below
 			if ( cls == "infodecal" && K( "texture" ) is { Length: > 0 } decalTex )
 			{
-				var dgo = Decal( world, scan, mats, decalTex, origin, !InSky( origin ) );
+				var dgo = Decal( world, scan, mats, decalTex, origin, true );
 				if ( dgo is null ) { skipped["infodecal (no surface found)"] = skipped.GetValueOrDefault( "infodecal (no surface found)" ) + 1; continue; }
 				AddChild( InSky( origin ) ? sky3d : decalsGo, dgo );
 				decalCount++;
@@ -979,7 +1032,7 @@ static class Baker
 			var ovFace = SurfaceFaceAt( world, ov.Origin );
 			var poly = new Poly { Points = pts, Material = mat, UAxis = Vector3.UnitX, VAxis = Vector3.UnitY, Scale = Vector2.One, Offset = Vector2.Zero, TexWidth = 1, TexHeight = 1, UvPoints = uvs,
 				LightFace = ovFace, PlaneIndex = ovFace >= 0 ? world.Faces[ovFace].Plane : -1, LightPoints = pts.Select( q => q - lift ).ToList() };
-			var go = SurfaceMarkObject( "overlay " + Path.GetFileName( mat ), poly, mats, !InSky( ov.Origin + n * 4 ) );
+			var go = SurfaceMarkObject( "overlay " + Path.GetFileName( mat ), poly, mats, true );
 			if ( go is null ) continue;
 			AddChild( InSky( ov.Origin + n * 4 ) ? sky3d : overlayGo, go );
 			overlayCount++;
@@ -1070,7 +1123,29 @@ static class Baker
 				skyRoots.Add( NewGuids( lc.DeepClone() ) );
 			AddComponent( sky3d, Component( "Sandbox.Skybox3D", ("SkyboxScene", $"maps/{bsp.Name}/{bsp.Name}_skybox.scene") ) );
 			roots.Add( (JsonNode)sky3d );
-			if ( skyCam is not null && skyCam.TryGetValue( "fogenable", out var fe ) && fe[0] == "1" ) w( "  3D skybox fog (sky_camera fogenable) not converted yet" );
+			// s&box draws the skybox in the map's own fog, scaled. A sky_camera with fog of its own gets it as an override (its
+			// distances are in the map's units, as here); the component is off so that it leaves the map alone.
+			string SkyKey( string k ) => skyCam!.TryGetValue( k, out var v ) && v.Count > 0 ? v[0].Trim() : "";
+			string FogKey( string k ) => defaultFog is not null && defaultFog.TryGetValue( k, out var v ) && v.Count > 0 ? v[0].Trim() : "";
+			var skyFogOn = SkyKey( "fogenable" ) == "1"; var mapFogOn = FogKey( "fogenable" ) == "1";
+			if ( skyFogOn != mapFogOn || skyFogOn && new[] { "fogcolor", "fogstart", "fogend", "fogmaxdensity" }.Any( k => SkyKey( k ) != FogKey( k ) && (k != "fogmaxdensity" || SkyKey( k ) != "") ) )
+			{
+				float SkyNum( string k, float d ) => float.TryParse( SkyKey( k ), Inv, out var v ) ? v : d;
+				var fc = ParseVec( SkyKey( "fogcolor" ) ) / 255f;
+				var density = SkyNum( "fogmaxdensity", 1 );
+				var skyFog = Component( "Sandbox.Fog",
+					("FogEnabled", skyFogOn), ("DistanceEnabled", true), ("Mode", "Distance"), ("DistanceMetric", "ViewDepth"),
+					("DistanceRange", $"{F( SkyNum( "fogstart", 0 ) )},{F( SkyNum( "fogend", 10000 ) )}"), ("FalloffExponent", 1),
+					("MaximumOpacity", density > 0 ? Math.Clamp( density, 0, 1 ) : 1), ("HeightEnabled", false), ("ColorSource", "Constant"),
+					("Color", $"{F( fc.X )},{F( fc.Y )},{F( fc.Z )},1"), ("DirectionalColorEnabled", false), ("SunLightingEnabled", false) );
+				skyFog["__enabled"] = false;
+				AddComponent( sky3d, skyFog );
+				((JsonArray)sky3d["Components"]!).OfType<JsonObject>().First( c => c["__type"]!.GetValue<string>() == "Sandbox.Skybox3D" )["FogOverride"] = new JsonObject
+				{
+					["_type"] = "component", ["component_id"] = skyFog["__guid"]!.GetValue<string>(), ["go"] = sky3d["__guid"]!.GetValue<string>(), ["component_type"] = "Fog",
+				};
+				w( $"  3D skybox: its own fog ({(skyFogOn ? "on" : "off")})" );
+			}
 		}
 
 		// ---- what never moves is static, like the BSP it came from: static lights are baked (GMod's vrad), and only
@@ -1270,13 +1345,14 @@ static class Baker
 		var skyMat = skyName is null ? null : mats.Sky( skyName );
 		AddComponent( skyGo, Component( "Sandbox.SkyBox2D", ("SkyMaterial", skyMat ?? "materials/skybox/skybox_day_01.vmat"), ("SkyIndirectLighting", lightmapMeshes is null), ("Tint", "1,1,1,1") ) );
 		roots.Insert( 0, (JsonNode)skyGo );
+		JsonObject? skyScene = null;
 		if ( skyRoots is not null )
 		{
 			// with a 3D skybox s&box draws the 2D sky of the skybox's scene, behind it (as Source draws the 2D sky behind the 3D one)
 			var skyGo2 = GameObject( "2D Skybox", Vector3.Zero, Quaternion.Identity, "skybox" );
-			AddComponent( skyGo2, Component( "Sandbox.SkyBox2D", ("SkyMaterial", skyMat ?? "materials/skybox/skybox_day_01.vmat"), ("SkyIndirectLighting", true), ("Tint", "1,1,1,1") ) );
+			AddComponent( skyGo2, Component( "Sandbox.SkyBox2D", ("SkyMaterial", skyMat ?? "materials/skybox/skybox_day_01.vmat"), ("SkyIndirectLighting", lightmapMeshes is null), ("Tint", "1,1,1,1") ) );
 			skyRoots.Insert( 0, (JsonNode)skyGo2 );
-			var skyScene = new JsonObject
+			skyScene = new JsonObject
 			{
 				["__guid"] = Guid.NewGuid().ToString(),
 				["GameObjects"] = skyRoots,
@@ -1287,9 +1363,6 @@ static class Baker
 				["__references"] = new JsonArray(),
 				["__version"] = 3,
 			};
-			var skyScenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + "_skybox.scene" );
-			Directory.CreateDirectory( Path.GetDirectoryName( skyScenePath )! );
-			File.WriteAllText( skyScenePath, skyScene.ToJsonString( new JsonSerializerOptions { WriteIndented = false, TypeInfoResolver = CacheJson.Default } ) );
 		}
 
 		roots.Add( (JsonNode)Display( gmLight?.Hdr ?? false, ents, colorCorrections > 0 ) );
@@ -1327,7 +1400,32 @@ static class Baker
 				uvs = Directory.EnumerateFiles( Path.Combine( opt.SboxDir, "data" ), $"mapporter_lm_{bsp.Name}.txt", SearchOption.AllDirectories )
 					.OrderByDescending( File.GetLastWriteTimeUtc ).FirstOrDefault();
 			if ( uvs is not null ) w( $"  lightmap layout file: {uvs}" );
-			LightmapWriter.Write( gmLight, lightmapMeshes, lmSettings, projectRoot, bsp.Name, w, uvs );
+			// the 3D skybox is a scene of its own, and so has a lightmap of its own: sharing one would take the space from the map
+			var skyMeshes = skyScene is null ? [] : lightmapMeshes.Where( m => ReferenceEquals( m.Component.Root, skyScene ) ).ToList();
+			var skySet = skyMeshes.Select( m => m.Component ).ToHashSet( ReferenceEqualityComparer.Instance );
+			LightmapWriter.Write( gmLight, lightmapMeshes.Where( m => !skySet.Contains( m.Component ) ).ToList(), lmSettings, projectRoot, bsp.Name, w, uvs );
+			if ( skyMeshes.Count > 0 )
+			{
+				var skyName3d = bsp.Name + "_skybox";
+				var skySettings = (JsonObject)lmSettings.DeepClone();
+				skySettings.Remove( "Textures" );
+				string? skyUvs = null;
+				if ( opt.SboxDir is not null && Directory.Exists( Path.Combine( opt.SboxDir, "data" ) ) )
+					skyUvs = Directory.EnumerateFiles( Path.Combine( opt.SboxDir, "data" ), $"mapporter_lm_{skyName3d}.txt", SearchOption.AllDirectories )
+						.OrderByDescending( File.GetLastWriteTimeUtc ).FirstOrDefault();
+				w( "  3D skybox's own lightmap:" );
+				LightmapWriter.Write( gmLight, skyMeshes, skySettings, projectRoot, skyName3d, w, skyUvs, 2048, bsp.Name );
+				skyScene!["SceneProperties"]!["Lightmap"] = skySettings;
+				var skyProbe = GameObject( "MapPorter Lightmap Layout", Vector3.Zero, Quaternion.Identity );
+				AddComponent( skyProbe, Component( "MapLightmapProbe", ("MapName", skyName3d) ) );
+				((JsonArray)skyScene["GameObjects"]!).Add( (JsonNode)skyProbe );
+			}
+		}
+		if ( skyScene is not null )
+		{
+			var skyScenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + "_skybox.scene" );
+			Directory.CreateDirectory( Path.GetDirectoryName( skyScenePath )! );
+			File.WriteAllText( skyScenePath, skyScene.ToJsonString( new JsonSerializerOptions { WriteIndented = false, TypeInfoResolver = CacheJson.Default } ) );
 		}
 		lightmapMeshes = null;
 		var scenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + ".scene" );
@@ -1830,6 +1928,43 @@ static class Baker
 
 	static JsonObject MeshComp( JsonObject mesh, string collision, string render, bool isStatic ) =>
 		Component( "Sandbox.MeshComponent", ("Collision", collision), ("Color", "1,1,1,1"), ("HideInGame", render == "Off"), ("IsTrigger", false), ("Mesh", mesh), ("RenderType", render), ("SmoothingAngle", 40), ("Static", isStatic) );
+
+	/// <summary>A flat, level outline as rectangles (s&box's water is a box): one when it is a rectangle, at any turn, else
+	/// strips that follow it.</summary>
+	static IEnumerable<(Vector3 Centre, Vector2 Size, float Yaw)> LevelRectangles( List<Vector3> pts )
+	{
+		var z = pts[0].Z;
+		if ( pts.Count == 4 )
+		{
+			Vector3 a = pts[1] - pts[0], b = pts[2] - pts[1], c = pts[3] - pts[2];
+			if ( MathF.Abs( Vector3.Dot( Vector3.Normalize( a ), Vector3.Normalize( b ) ) ) < 0.001f && (a + c).Length() < 0.5f )
+			{
+				// along an axis: no turn, so the sizes simply swap
+				if ( MathF.Abs( a.X ) < 0.01f || MathF.Abs( a.Y ) < 0.01f )
+				{
+					Vector3 lo = pts.Aggregate( Vector3.Min ), hi = pts.Aggregate( Vector3.Max );
+					yield return ((lo + hi) / 2, new Vector2( hi.X - lo.X, hi.Y - lo.Y ), 0);
+				}
+				else yield return ((pts[0] + pts[2]) / 2, new Vector2( a.Length(), b.Length() ), MathF.Atan2( a.Y, a.X ) * 180 / MathF.PI);
+				yield break;
+			}
+		}
+		float x0 = pts.Min( p => p.X ), x1 = pts.Max( p => p.X );
+		var strips = Math.Clamp( (int)MathF.Ceiling( (x1 - x0) / 64 ), 1, 16 );
+		for ( var i = 0; i < strips; i++ )
+		{
+			float l = x0 + (x1 - x0) * i / strips, r = x0 + (x1 - x0) * (i + 1) / strips, mid = (l + r) / 2;
+			float lo = float.MaxValue, hi = float.MinValue;
+			for ( var k = 0; k < pts.Count; k++ )
+			{
+				var p = pts[k]; var q = pts[(k + 1) % pts.Count];
+				if ( (p.X <= mid) == (q.X <= mid) ) continue;
+				var y = p.Y + (q.Y - p.Y) * (mid - p.X) / (q.X - p.X);
+				lo = MathF.Min( lo, y ); hi = MathF.Max( hi, y );
+			}
+			if ( hi > lo ) yield return (new Vector3( mid, (lo + hi) / 2, z ), new Vector2( r - l, hi - lo ), 0);
+		}
+	}
 
 	/// <summary>One brush. Tool faces (nodraw, clip, skybox...) are kept for collision but never drawn:
 	/// a brush that mixes them gets a hidden collision mesh plus a visible child mesh without them.</summary>

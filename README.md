@@ -26,16 +26,6 @@ MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunc
 - The **content the map uses**. If the Workshop page lists required addons, subscribe to them and let Garry's Mod download
   them. MapPorter reads them from there. Without them, some models and textures will be missing.
 
-## Quick start
-
-1. Drag the map's `.bsp` onto `MapPorter.exe`. You can also double-click `MapPorter.exe` and paste the path.
-2. Type `1` to convert.
-3. Pick your s&box project from the list, or paste its folder. MapPorter remembers it, so next time you can press Enter.
-4. Open the new scene in the s&box editor. It is in your project under `Assets/maps/<map name>/<map name>.scene`.
-   Let it finish loading. **The lighting looks patchy at this point, which is normal.**
-5. Close the scene **without saving it**, and convert the same map again.
-6. Restart s&box and open the scene again. The lighting is now right.
-
 If the map came with its own `materials`, `models` or `sound` folders, keep them next to the `maps` folder:
 
     my_map/

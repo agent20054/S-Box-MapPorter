@@ -50,14 +50,27 @@ You need to do this once per map. Do it again if the lighting turns patchy after
 Put quotes around any path that contains a space or an `&`, such as `"C:\Users\You\Documents\s&box projects\my_project"`.
 If you leave out the command, MapPorter asks you what to do.
 
+### Options in the MapPorter window
+
+You can use every option when you double-click `MapPorter.exe` too. Type your answer, then the options after it. Each step
+lists the ones that fit it in brackets, but any step takes any option. For example, to convert with a fresh file list:
+
+    Choose 1, 2, 3 or 4
+      [--reindex] [--no-workshop] ...: 1 --reindex
+
+And to use the last project, with the map's colour grading:
+
+    A number, or the path of the project's folder (Enter for my_project)
+      [--color-correction] ...: --color-correction
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `bake` | Converts the map into your s&box project. This is choice 1 in the menu. |
 | `scan` | Changes nothing. Lists what the map needs, where each part was found, and what is missing. This is choice 2 in the menu. |
-| `props` | Converts models into s&box props with physics, without the map. Give it a folder with a `models` folder in it, or a `.bsp` to take every model that map uses. |
-| `pack` | Doesn't convert. Packs the map and the content it needs into one `.gma` in `garrysmod/addons`, for people who play it through s&box's own Garry's Mod mount. Players then do need Garry's Mod. |
+| `props` | Converts models into s&box props with physics, without the map. Give it a folder with a `models` folder in it, or a `.bsp` to take every model that map uses. This is choice 3 in the menu. |
+| `pack` | Doesn't convert. Packs the map and the content it needs into one `.gma` in `garrysmod/addons`, for people who play it through s&box's own Garry's Mod mount. Players then do need Garry's Mod. This is choice 4 in the menu. |
 
 ## Options
 

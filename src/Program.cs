@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using MapPorter;
 
 // MapPorter: turns Garry's Mod maps into native s&box maps.
@@ -12,47 +13,26 @@ var propOpt = new PropPack.Options();
 var content = new List<string>();
 bool dryRun = false, reindex = false, interactive = false, noFlip = false, colorCorrection = false;
 
+if ( args.Length == 2 && args[0] == "debug" ) { DebugTool.Run( args[1] ); return 0; }
 for ( var i = 0; i < argsList.Count; i++ )
 {
 	var a = argsList[i];
-	string Next() => i + 1 < argsList.Count ? argsList[++i] : throw new ArgumentException( $"{a} needs a value" );
-	switch ( a.ToLowerInvariant() )
-	{
-		case "scan" or "pack" or "bake" or "props" when command is null && target is null: command = a.ToLowerInvariant(); break;
-		case "--gmod": gmod = Next(); break;
-		case "--project": project = Next(); break;
-		case "--no-normal-flip": noFlip = true; break;
-		case "--color-correction": colorCorrection = true; break;
-		case "--content": content.Add( Next() ); break;
-		case "--out": outFile = Next(); break;
-		case "--sbox": sboxDir = Next(); break;
-		case "--workshop": workshopDir = Next(); break;
-		case "--no-workshop": noWorkshop = true; break;
-		case "--cache": cacheDir = Next(); break;
-		case "--lightmap-uvs": lmUvs = Next(); break;
-		case "--map": mapFilter = Next(); break;
-		case "--dry-run": dryRun = true; break;
-		case "--valve": propOpt.Valve = Next().ToLowerInvariant(); break;
-		case "--list-id": propOpt.ListId = Next(); break;
-		case "--list-name": propOpt.ListName = Next(); break;
-		case "--exclude": propOpt.Exclude.Add( Next() ); break;
-		case "--sort": propOpt.SortOrder = int.Parse( Next() ); break;
-		case "--reindex": reindex = true; break;
-		case "-h" or "--help" or "/?":
-			Console.WriteLine( Help );
-			return 0;
-		default: target = a; break;
-	}
+	if ( a.ToLowerInvariant() is "-h" or "--help" or "/?" ) { Console.WriteLine( Help ); return 0; }
+	if ( a.ToLowerInvariant() is "scan" or "pack" or "bake" or "props" && command is null && target is null ) { command = a.ToLowerInvariant(); continue; }
+	if ( !a.StartsWith( "--" ) ) { target = a; continue; }
+	var value = TakesValue( a ) && i + 1 < argsList.Count ? argsList[++i] : null;
+	if ( SetOption( a, value ) is { } problem ) { Console.WriteLine( $"{problem} See --help." ); return 1; }
 }
 
-if ( args.Length == 2 && args[0] == "debug" ) { DebugTool.Run( args[1] ); return 0; }
 Console.WriteLine( "MapPorter: Garry's Mod maps -> native s&box maps" );
 Console.WriteLine();
+const string ContentOptions = "[--content <folder>] [--map <text>]";
+var asked = target is null;
 if ( target is null )
 {
 	interactive = true;
-	Console.Write( "Path to a .bsp, or an extracted map/addon folder (you can drag it in here): " );
-	target = Console.ReadLine();
+	Console.WriteLine( "Path to a .bsp, or an extracted map/addon folder (you can drag it in here)" );
+	target = Ask( $"  {ContentOptions}: " );
 }
 target = target?.Trim().Trim( '"' );
 if ( string.IsNullOrEmpty( target ) || !(File.Exists( target ) || Directory.Exists( target )) )
@@ -65,8 +45,15 @@ if ( command is null )
 	interactive = true;
 	Console.WriteLine( "  1 = Convert to a native s&box map (scene, materials, textures)" );
 	Console.WriteLine( "  2 = Scan only (report what the map needs)" );
-	Console.Write( "Choose 1 or 2: " );
-	command = Console.ReadLine()?.Trim() == "2" ? "scan" : "bake";
+	Console.WriteLine( "  3 = Convert only the models, as s&box props [--valve include|skip|only] [--exclude <path>] [--list-id <id>] [--list-name <name>] [--sort <number>]" );
+	Console.WriteLine( "  4 = Pack into a .gma for s&box's Garry's Mod mount [--dry-run]" );
+	Console.WriteLine( "Choose 1, 2, 3 or 4" );
+	while ( command is null )
+	{
+		var choice = Ask( $"  {(asked ? "" : ContentOptions + " ")}[--reindex] [--no-workshop] [--workshop <folder>] [--gmod <folder>] [--cache <folder>] [--out <file>]: " );
+		command = choice switch { "" or "1" => "bake", "2" => "scan", "3" => "props", "4" => "pack", _ => null };
+		if ( command is null ) Console.WriteLine( $"\"{choice}\" isn't one of the choices." );
+	}
 }
 
 gmod ??= GmodInstall.Find();
@@ -79,7 +66,7 @@ else Console.WriteLine( $"Garry's Mod: {gmod}" );
 
 if ( command is "bake" or "props" )
 {
-	project ??= SboxInstall.ChooseProject( interactive );
+	project ??= SboxInstall.ChooseProject( interactive ? Ask : null, command == "bake" ? "[--color-correction] [--no-normal-flip] [--sbox <folder>] [--lightmap-uvs <file>]" : "" );
 	if ( project is null ) { Console.WriteLine( "Which s&box project? Pass --project \"<folder with the .sbproj>\"." ); return Pause( 1 ); }
 	if ( !Directory.Exists( project ) ) { Console.WriteLine( $"s&box project not found: {project}. Pass --project \"<folder with the .sbproj>\"." ); return Pause( 1 ); }
 	Console.WriteLine( $"s&box project: {project}" );
@@ -173,6 +160,79 @@ if ( outFile is not null )
 	Console.WriteLine( $"Report saved to {outFile}" );
 }
 return Pause( 0 );
+
+// Reads an answer in the window. Options can follow it, as on the command line: 1 --reindex --out report.txt
+string Ask( string prompt )
+{
+	while ( true )
+	{
+		Console.Write( prompt );
+		var line = (Console.ReadLine() ?? "").Trim();
+		var (answer, options) = SplitAnswer( line );
+		string? problem = null;
+		foreach ( var (name, value) in options )
+		{
+			if ( name.Equals( "--help", StringComparison.OrdinalIgnoreCase ) ) { problem = Help; break; }
+			problem = SetOption( name, value );
+			if ( problem is not null ) break;
+		}
+		if ( problem is null ) return answer;
+		Console.WriteLine( problem );
+	}
+}
+
+static (string Answer, List<(string Name, string? Value)> Options) SplitAnswer( string line )
+{
+	var options = new List<(string, string?)>();
+	// a path may hold " --" itself
+	if ( File.Exists( line ) || Directory.Exists( line ) ) return (line, options);
+	var answer = Regex.Match( line, @"^(?:""(?<a>[^""]*)""|(?<a>(?!--).*?))(?=\s+--|\s*$)" );
+	var rest = line[answer.Length..];
+	// a value runs to the next option, so a folder with spaces works without quotes too
+	foreach ( Match m in Regex.Matches( rest, @"(?<=^|\s)(?<n>--[A-Za-z-]+)(?:\s+(?:""(?<v>[^""]*)""|(?<v>(?!--).+?)))?(?=\s+--|\s*$)" ) )
+		options.Add( (m.Groups["n"].Value, m.Groups["v"].Success ? m.Groups["v"].Value : null) );
+	return (answer.Groups["a"].Value.Trim(), options);
+}
+
+static bool TakesValue( string option ) => option.ToLowerInvariant() is "--gmod" or "--project" or "--content" or "--out" or "--sbox" or "--workshop" or "--cache"
+	or "--lightmap-uvs" or "--map" or "--valve" or "--list-id" or "--list-name" or "--exclude" or "--sort";
+
+// Sets one option, or says what is wrong with it.
+string? SetOption( string option, string? value )
+{
+	if ( TakesValue( option ) && string.IsNullOrWhiteSpace( value ) ) return $"{option} needs a value.";
+	if ( !TakesValue( option ) && value is not null ) return $"{option} doesn't take a value (\"{value}\").";
+	switch ( option.ToLowerInvariant() )
+	{
+		case "--gmod": gmod = value; break;
+		case "--project": project = value; break;
+		case "--no-normal-flip": noFlip = true; break;
+		case "--color-correction": colorCorrection = true; break;
+		case "--content": content.Add( value! ); break;
+		case "--out": outFile = value; break;
+		case "--sbox": sboxDir = value; break;
+		case "--workshop": workshopDir = value; break;
+		case "--no-workshop": noWorkshop = true; break;
+		case "--cache": cacheDir = value; break;
+		case "--lightmap-uvs": lmUvs = value; break;
+		case "--map": mapFilter = value; break;
+		case "--dry-run": dryRun = true; break;
+		case "--valve":
+			if ( value!.ToLowerInvariant() is not ("include" or "skip" or "only") ) return "--valve takes include, skip or only.";
+			propOpt.Valve = value.ToLowerInvariant();
+			break;
+		case "--list-id": propOpt.ListId = value; break;
+		case "--list-name": propOpt.ListName = value; break;
+		case "--exclude": propOpt.Exclude.Add( value! ); break;
+		case "--sort":
+			if ( !int.TryParse( value, out var sort ) ) return "--sort takes a number.";
+			propOpt.SortOrder = sort;
+			break;
+		case "--reindex": reindex = true; break;
+		default: return $"There is no option {option}.";
+	}
+	return null;
+}
 
 int Pause( int code )
 {

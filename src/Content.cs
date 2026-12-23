@@ -390,7 +390,7 @@ static class SboxInstall
 	}
 
 	/// <summary>The project to write to when none was given: the last one used, or one picked from Documents/s&box projects.</summary>
-	public static string? ChooseProject( bool ask )
+	public static string? ChooseProject( Func<string, string>? ask, string options )
 	{
 		var memory = System.IO.Path.Combine( AppContext.BaseDirectory, "last_project.txt" );
 		var last = File.Exists( memory ) ? File.ReadAllText( memory ).Trim() : "";
@@ -398,12 +398,12 @@ static class SboxInstall
 		var home = System.IO.Path.Combine( Environment.GetFolderPath( Environment.SpecialFolder.MyDocuments ), "s&box projects" );
 		var found = Directory.Exists( home )
 			? Directory.EnumerateDirectories( home ).Where( d => Directory.EnumerateFiles( d, "*.sbproj" ).Any() ).Order( StringComparer.OrdinalIgnoreCase ).ToList() : [];
-		if ( !ask ) return last.Length > 0 ? last : found.Count == 1 ? found[0] : null;
+		if ( ask is null ) return last.Length > 0 ? last : found.Count == 1 ? found[0] : null;
 
 		Console.WriteLine( "Which s&box project should the map go into?" );
 		for ( var i = 0; i < found.Count; i++ ) Console.WriteLine( $"  {i + 1,3}. {System.IO.Path.GetFileName( found[i] )}" );
-		Console.Write( (found.Count > 0 ? "A number, or the path" : "Path") + " of the project's folder" + (last.Length > 0 ? $" (Enter for {System.IO.Path.GetFileName( last )})" : "") + ": " );
-		var answer = Console.ReadLine()?.Trim().Trim( '"' ) ?? "";
+		Console.WriteLine( (found.Count > 0 ? "A number, or the path" : "Path") + " of the project's folder" + (last.Length > 0 ? $" (Enter for {System.IO.Path.GetFileName( last )})" : "") );
+		var answer = ask( options.Length > 0 ? $"  {options}: " : "  : " ).Trim().Trim( '"' );
 		var project = answer.Length == 0 ? last : int.TryParse( answer, out var pick ) && pick >= 1 && pick <= found.Count ? found[pick - 1] : answer;
 		if ( project.Length == 0 ) return null;
 		try { if ( Directory.Exists( project ) ) File.WriteAllText( memory, project ); }

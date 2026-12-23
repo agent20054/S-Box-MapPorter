@@ -162,3 +162,8 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
 - The project is asked for (and remembered in `last_project.txt`) instead of a fixed folder name.
 - s&box is found through Steam's library list. Before, only `--sbox` gave MapPorter the saved lightmap layout, so a map
   converted from the menu never got past the patchy first lighting.
+
+## v125 (2026-12-23): options in the window
+- Every question in the double-click window goes through `Ask`, which takes options after the answer (`1 --reindex`). The
+  command line uses the same `SetOption`. An unknown option or a wrong value is reported instead of being taken as the path.
+- The menu also offers `props` and `pack`.

@@ -205,3 +205,14 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
   somewhere else, only while the scene has agents. `prop_door_rotating` is tagged `nonav` and opened for NPCs near it.
 - `env_wind` is `MapWind`. `MapRope` runs the rope simulation near the camera, and sways a little without a wind entity too.
 - Ladders: a dismount point only counts for the end it is nearest to. On short ladders the bottom took the top's point.
+
+## v130 (2026-12-23): teleporters and doors that start open
+- `AddOutput` can change an entity's keys (`target`, `landmark`, `wait`, `damage`), not only `targetname`. Maps use it to pick a
+  random teleport destination: OnStartTouch, `logic_case` PickRandom, `trigger,AddOutput,target X`.
+- `trigger_teleport` moves whoever is touching it, on every tick, as `CTriggerTeleport::Touch` does. It used to act only when
+  someone walked in. OnEndTouch now fires after a teleport too.
+- A trigger that isn't one plain box carries its brush sides in `Shape`, tested against the player's 32x32x72 hull. Its bounding
+  box can be far bigger than the brushes, and overlap a spawn point or another teleporter's exit.
+- `func_door` with `spawnpos` 1 (or the old start-open flag) is closed in the map and moves to its open spot at spawn
+  (`CBaseDoor::Spawn`). MapPorter took the map's spot as the open one, so the door started shut and closed into the wall.
+  `func_movelinear` really is at its start position in the map. A door that starts open doesn't close by itself.

@@ -32,6 +32,9 @@ public class MapEntity : Component
 	/// <summary>Handle a Source input such as Open, Close, Toggle, Press.</summary>
 	public virtual void HandleInput( string input, string param, GameObject activator ) { }
 
+	/// <summary>Changes one of the entity's Source keys (the AddOutput input). False if it has no such key.</summary>
+	public virtual bool SetKey( string key, string value ) { return false; }
+
 	public virtual bool CanUse() { return false; }
 
 	/// <summary>Called when a player presses Use on this entity or one of its pieces.</summary>
@@ -142,8 +145,13 @@ public class MapEntity : Component
 		if ( lin == "fireuser4" ) { e.Fire( e.OnUser4, activator ); return; }
 		if ( lin == "addoutput" )
 		{
+			// "target Red_Tele1": a key and its new value
 			string pt = param.Trim();
-			if ( pt.ToLower().StartsWith( "targetname" ) ) { e.TargetName = pt.Substring( 10 ).Trim(); return; }
+			int space = pt.IndexOf( ' ' );
+			string key = space < 0 ? pt.ToLower() : pt.Substring( 0, space ).ToLower();
+			string value = space < 0 ? "" : pt.Substring( space + 1 ).Trim();
+			if ( key == "targetname" ) { e.TargetName = value; return; }
+			if ( e.SetKey( key, value ) ) return;
 		}
 		e.HandleInput( input, param, activator );
 	}
@@ -215,6 +223,9 @@ public class MapMover : MapEntity
 	/// <summary>Seconds before closing again; -1 stays open.</summary>
 	[Property] public float Wait { get; set; } = -1;
 	[Property] public float StartPosition { get; set; } = 0;
+	/// <summary>func_door: the map has it closed, and it jumps to StartPosition when the game starts. A func_movelinear is
+	/// already at its StartPosition in the map.</summary>
+	[Property] public bool PlacedClosed { get; set; }
 	[Property] public bool UseOpens { get; set; }
 	[Property] public bool TouchOpens { get; set; }
 	[Property] public bool Toggle { get; set; }
@@ -232,16 +243,22 @@ public class MapMover : MapEntity
 
 	public float Position { get; set; }
 	public float Goal { get; set; }
+	/// <summary>How far it jumped from its place in the map when the game started.</summary>
+	public Vector3 StartJump { get; set; }
 
 	Vector3 closedPos;
 	Vector3 dir;
 	float arrivedAt;
 	bool arrived = true;
+	// a door that starts open stays open: only opening it starts the wait before it closes
+	bool closesItself;
 
 	protected override void OnStart()
 	{
 		dir = MoveDirection.Normal;
-		closedPos = WorldPosition - dir * Distance * StartPosition;
+		closedPos = WorldPosition;
+		if ( PlacedClosed ) StartJump = dir * Distance * StartPosition;
+		else closedPos = closedPos - dir * Distance * StartPosition;
 		Position = StartPosition;
 		Goal = StartPosition;
 	}
@@ -260,6 +277,7 @@ public class MapMover : MapEntity
 	{
 		if ( Goal == 1 ) return;
 		Goal = 1;
+		closesItself = true;
 		arrived = false;
 		PlaySound( OpenStartSound );
 		Fire( OnOpen, activator );
@@ -336,7 +354,7 @@ public class MapMover : MapEntity
 			else if ( Goal <= 0 ) { PlaySound( CloseStopSound ); Fire( OnFullyClosed, null ); }
 			else PlaySound( OpenStopSound );
 		}
-		else if ( Goal >= 1 && Wait >= 0 && !Toggle && Time.Now - arrivedAt > Wait )
+		else if ( Goal >= 1 && closesItself && Wait >= 0 && !Toggle && Time.Now - arrivedAt > Wait )
 		{
 			if ( !(TouchOpens && PlayerNear()) ) Close( null );
 		}
@@ -442,6 +460,8 @@ public class MapButton : MapEntity
 public class MapDoorRotating : MapEntity, Component.IPressable
 {
 	[Property] public float Distance { get; set; } = 90;
+	/// <summary>func_door_rotating: closed in the map, but swings open at once when the game starts.</summary>
+	[Property] public bool StartOpen { get; set; }
 	/// <summary>Degrees per second.</summary>
 	[Property] public float Speed { get; set; } = 100;
 	/// <summary>Seconds before closing again; -1 stays open.</summary>
@@ -467,8 +487,13 @@ public class MapDoorRotating : MapEntity, Component.IPressable
 	Rotation closedRot;
 	bool haveClosedRot;
 	float openedAt;
+	bool closesItself;
 
-	protected override void OnStart() { CaptureClosed(); }
+	protected override void OnStart()
+	{
+		CaptureClosed();
+		if ( StartOpen ) { Angle = Distance; Goal = Distance; }
+	}
 
 	void CaptureClosed()
 	{
@@ -537,6 +562,7 @@ public class MapDoorRotating : MapEntity, Component.IPressable
 		}
 		Goal = goal;
 		openedAt = Time.Now;
+		closesItself = true;
 		PlaySound( MoveSound );
 		Fire( OnOpen, activator );
 	}
@@ -598,7 +624,7 @@ public class MapDoorRotating : MapEntity, Component.IPressable
 				else PlaySound( OpenSound );
 			}
 		}
-		else if ( Goal != 0 && Wait >= 0 && Time.Now - openedAt > Wait + Math.Abs( Distance ) / Math.Max( 1, Speed ) )
+		else if ( Goal != 0 && closesItself && Wait >= 0 && Time.Now - openedAt > Wait + Math.Abs( Distance ) / Math.Max( 1, Speed ) )
 		{
 			Close();
 		}
@@ -642,10 +668,13 @@ public class MapPressRelay : Component, Component.IPressable
 	}
 }
 
-/// <summary>trigger_multiple / trigger_once: fires outputs when players walk in and out of a box.</summary>
+/// <summary>trigger_multiple / trigger_once: fires outputs when players walk in and out of a volume.</summary>
 public class MapTrigger : MapEntity
 {
 	[Property] public Vector3 Extents { get; set; } = new Vector3( 32, 32, 32 );
+	/// <summary>The brushes inside the box when it isn't one plain box: "nx ny nz distance" for each side, sides separated by
+	/// commas and brushes by semicolons, relative to this object.</summary>
+	[Property] public string Shape { get; set; } = "";
 	/// <summary>Seconds between OnTrigger while someone stays inside; -1 fires once and never again.</summary>
 	[Property] public float Wait { get; set; } = 1;
 	[Property] public bool Disabled { get; set; }
@@ -664,6 +693,7 @@ public class MapTrigger : MapEntity
 	List<GameObject> inside = new List<GameObject>();
 	float nextTrigger;
 	float nextHurt;
+	string notFound = "";
 
 	void Hurt( GameObject who, float amount )
 	{
@@ -683,6 +713,49 @@ public class MapTrigger : MapEntity
 	}
 	bool spent;
 
+	// the sides of the Shape brushes, four numbers each, and where each brush's numbers end
+	List<float> sides;
+	List<int> ends;
+
+	void ReadShape()
+	{
+		sides = new List<float>();
+		ends = new List<int>();
+		if ( Shape == "" ) return;
+		string[] brushes = Shape.Split( ';' );
+		for ( int b = 0; b < brushes.Length; b++ )
+		{
+			string[] planes = brushes[b].Split( ',' );
+			for ( int p = 0; p < planes.Length; p++ )
+			{
+				string[] n = planes[p].Trim().Split( ' ' );
+				for ( int k = 0; k < 4; k++ ) sides.Add( float.Parse( n[k], System.Globalization.CultureInfo.InvariantCulture ) );
+			}
+			ends.Add( sides.Count );
+		}
+	}
+
+	/// <summary>Whether the hull of a player standing at this spot touches one of the Shape brushes.</summary>
+	bool TouchesShape( Vector3 feet )
+	{
+		if ( sides == null ) ReadShape();
+		if ( ends.Count == 0 ) return true;
+		Vector3 c = feet + new Vector3( 0, 0, 36 ) - WorldPosition;
+		int i = 0;
+		for ( int b = 0; b < ends.Count; b++ )
+		{
+			bool touches = true;
+			while ( i < ends[b] )
+			{
+				float reach = 16 * MathF.Abs( sides[i] ) + 16 * MathF.Abs( sides[i + 1] ) + 36 * MathF.Abs( sides[i + 2] );
+				if ( sides[i] * c.x + sides[i + 1] * c.y + sides[i + 2] * c.z - sides[i + 3] > reach ) touches = false;
+				i = i + 4;
+			}
+			if ( touches ) return true;
+		}
+		return false;
+	}
+
 	protected override void Tick()
 	{
 		if ( IsProxy || Disabled ) return;
@@ -694,7 +767,7 @@ public class MapTrigger : MapEntity
 		foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() )
 		{
 			Vector3 v = p.WorldPosition;
-			if ( v.x >= min.x && v.y >= min.y && v.z >= min.z && v.x <= max.x && v.y <= max.y && v.z <= max.z ) now.Add( p.GameObject );
+			if ( v.x >= min.x && v.y >= min.y && v.z >= min.z && v.x <= max.x && v.y <= max.y && v.z <= max.z && TouchesShape( v ) ) now.Add( p.GameObject );
 		}
 		for ( int i = 0; i < now.Count; i++ )
 		{
@@ -702,8 +775,9 @@ public class MapTrigger : MapEntity
 			if ( inside.Count == 0 ) Fire( OnStartTouchAll, now[i] );
 			inside.Add( now[i] );
 			Fire( OnStartTouch, now[i] );
-			if ( TeleportTo != "" ) Teleport( now[i] );
 		}
+		// Source teleports whoever is touching, not only whoever just walked in: an output can name the destination later
+		if ( TeleportTo != "" && !Disabled ) for ( int t = 0; t < now.Count; t++ ) Teleport( now[t] );
 		int k = 0;
 		while ( k < inside.Count )
 		{
@@ -730,13 +804,29 @@ public class MapTrigger : MapEntity
 	void Teleport( GameObject who )
 	{
 		MapEntity dest = FindEntity( Scene, TeleportTo );
-		Log.Info( "MapPorter: " + TargetName + " teleports to " + TeleportTo + (dest == null ? " (not found)" : "") );
-		if ( dest == null ) return;
+		if ( dest == null )
+		{
+			if ( notFound != TeleportTo ) Log.Info( "MapPorter: " + TargetName + " teleports to " + TeleportTo + " (not found)" );
+			notFound = TeleportTo;
+			return;
+		}
+		Log.Info( "MapPorter: " + TargetName + " teleports to " + TeleportTo );
 		Vector3 pos = dest.WorldPosition;
 		MapEntity mark = Landmark == "" ? null : FindEntity( Scene, Landmark );
 		if ( mark != null ) pos = pos + (who.WorldPosition - mark.WorldPosition);
 		MoveTo( who, pos, mark == null, dest.WorldRotation.Yaw() );
-		inside.Remove( who );
+		// they stay in "inside" until the next tick finds them gone, which fires OnEndTouch
+	}
+
+	public override bool SetKey( string key, string value )
+	{
+		float v = 0;
+		if ( key == "target" ) TeleportTo = value;
+		else if ( key == "landmark" ) Landmark = value;
+		else if ( key == "wait" && float.TryParse( value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v ) ) Wait = v;
+		else if ( key == "damage" && float.TryParse( value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v ) ) Damage = v;
+		else return false;
+		return true;
 	}
 
 	public override void HandleInput( string input, string param, GameObject activator )
@@ -792,6 +882,13 @@ public class MapLogic : MapEntity
 public class MapPointTeleport : MapEntity
 {
 	[Property] public string Target { get; set; } = "";
+
+	public override bool SetKey( string key, string value )
+	{
+		if ( key != "target" ) return false;
+		Target = value;
+		return true;
+	}
 
 	public override void HandleInput( string input, string param, GameObject activator )
 	{

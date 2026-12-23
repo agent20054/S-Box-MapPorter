@@ -26,6 +26,14 @@ public class MapNavigation : Component
 		m.Built = m.Go.WorldTransform;
 		m.Last = m.Built;
 		m.BuiltBounds = m.Go.GetBounds();
+		// a door that starts open was closed when the mesh was made
+		MapMover slider = c as MapMover;
+		if ( slider != null )
+		{
+			Vector3 jump = slider.StartJump;
+			m.Built = m.Built.WithPosition( m.Built.Position - jump );
+			m.BuiltBounds = new BBox( m.BuiltBounds.Mins - jump, m.BuiltBounds.Maxs - jump );
+		}
 		movers.Add( m );
 	}
 

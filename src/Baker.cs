@@ -924,6 +924,7 @@ static class Baker
 					AddComponent( tgo, Component( "MapTrigger",
 						("TargetName", K( "targetname" ) ?? ""),
 						("Extents", V3( (tmax - tmin) / 2 )),
+						("Shape", TriggerShape( world, mi )),
 						("Wait", cls == "trigger_once" ? -1 : TN( "wait", 1 )),
 						("TeleportTo", cls == "trigger_teleport" ? K( "target" ) ?? "" : ""),
 						("Landmark", cls == "trigger_teleport" ? K( "landmark" ) ?? "" : ""),
@@ -1694,6 +1695,29 @@ static class Baker
 
 	static bool SamePlane( BspWorld.Plane a, BspWorld.Plane b ) => Vector3.Dot( a.Normal, b.Normal ) > 0.999f && MathF.Abs( a.Dist - b.Dist ) < 0.5f;
 
+	/// <summary>The sides of a trigger's brushes, relative to the middle of its bounds, or "" when it is one plain box.</summary>
+	static string TriggerShape( BspWorld w, int model )
+	{
+		var brushes = w.ModelBrushes( model ).ToList();
+		var middle = (w.Models[model].Mins + w.Models[model].Maxs) / 2;
+		var plain = true;
+		var shapes = new List<string>();
+		foreach ( var bi in brushes )
+		{
+			var b = w.Brushes[bi];
+			var sides = new List<string>();
+			for ( var s = b.FirstSide; s < b.FirstSide + b.NumSides; s++ )
+			{
+				var plane = w.Planes[w.BrushSides[s].Plane];
+				var n = plane.Normal;
+				if ( MathF.Max( MathF.Abs( n.X ), MathF.Max( MathF.Abs( n.Y ), MathF.Abs( n.Z ) ) ) < 0.9999f ) plain = false;
+				sides.Add( $"{F( n.X )} {F( n.Y )} {F( n.Z )} {F( plane.Dist - Vector3.Dot( n, middle ) )}" );
+			}
+			shapes.Add( string.Join( ",", sides ) );
+		}
+		return plain && brushes.Count <= 1 ? "" : string.Join( ";", shapes );
+	}
+
 	static bool IsCentered( BspWorld w, int model )
 	{
 		var m = w.Models[model];
@@ -1788,7 +1812,9 @@ static class Baker
 					("Distance", MathF.Max( 0, dist )),
 					("Speed", N( "speed", 100 )),
 					("Wait", door ? N( "wait", 4 ) : -1),
-					("StartPosition", door ? (N( "spawnpos", 0 ) > 0 ? 1 : 0) : Math.Clamp( N( "startposition", 0 ), 0, 1 )),
+					("StartPosition", door ? (N( "spawnpos", 0 ) > 0 || (flags & 1) != 0 ? 1 : 0) : Math.Clamp( N( "startposition", 0 ), 0, 1 )),
+					// the map holds a func_door closed, and a func_movelinear where it starts
+					("PlacedClosed", door),
 					("UseOpens", door && (flags & 256) != 0),
 					("TouchOpens", touch),
 					("Toggle", door && (flags & 32) != 0),
@@ -1810,6 +1836,7 @@ static class Baker
 				return Component( "MapDoorRotating",
 					("TargetName", target),
 					("Distance", dist),
+					("StartOpen", N( "spawnpos", 0 ) > 0),
 					("Speed", N( "speed", 100 )),
 					("Wait", (flags & 32) != 0 ? -1 : N( "wait", 4 )),
 					("Locked", (flags & 2048) != 0),

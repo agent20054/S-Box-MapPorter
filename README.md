@@ -7,7 +7,6 @@ converted map don't need Garry's Mod.
 MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunch or Valve.
 
 - [What you need](#what-you-need)
-- [Quick start](#quick-start)
 - [Why you convert twice](#why-you-convert-twice)
 - [Command line](#command-line)
 - [Commands](#commands)

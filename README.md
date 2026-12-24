@@ -66,10 +66,10 @@ lists the ones that fit it in brackets, but any step takes any option. For examp
     Choose 1, 2, 3 or 4
       [--reindex] [--no-workshop] ...: 1 --reindex
 
-And to use the last project, with the map's colour grading:
+And to use the last project, without the map's colour grading:
 
     A number, or the path of the project's folder (Enter for my_project)
-      [--color-correction] ...: --color-correction
+      [--no-color-correction] ...: --no-color-correction
 
 ## Commands
 
@@ -108,7 +108,7 @@ These are for `bake`.
 
 | Option | What it does | If you leave it out |
 |---|---|---|
-| `--color-correction` | Applies the map's own colour grading, as Garry's Mod does when its colour correction video setting is on. | Off, and the colours stay plain. |
+| `--no-color-correction` | Leaves out the map's own colour grading, as Garry's Mod does when its colour correction video setting is off. | The colours are graded, as the map's author made them. |
 | `--no-normal-flip` | Leaves the green channel of normal maps as it is. Try it if bumps look like dents. | The channel is flipped, because Source and s&box read it in opposite ways. |
 | `--lightmap-uvs <file>` | Uses this saved lightmap layout file (`mapporter_lm_<map>.txt`) instead of looking for it. | The newest one in s&box's `data` folder is used. |
 
@@ -152,7 +152,7 @@ Convert a map that uses two content packs you extracted yourself:
 
 Convert only the night version from a folder with several maps, with its colour grading:
 
-    MapPorter.exe bake "C:\Maps\gm_example" --map night --color-correction
+    MapPorter.exe bake "C:\Maps\gm_example" --map night
 
 Say where the games are, if MapPorter can't find them:
 

@@ -47,6 +47,11 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		return false;
 	}
 
+	/// <summary>Whether a material has a normal map or phong shading, or null when there is no such material.</summary>
+	public bool? HasNormalMap( string material ) => LoadVmt( material ) is not { } m ? null
+		: m.Kv.TryGetValue( "$bumpmap", out var b ) && b.Trim().Length > 0 || m.Kv.TryGetValue( "$normalmap", out var n ) && n.Trim().Length > 0
+			|| m.Kv.TryGetValue( "$phong", out var p ) && p.Trim() is not ("" or "0" or "false");
+
 	/// <summary>Whether a material takes its shine from the nearest env_cubemap (so it looks different around the map).</summary>
 	public bool UsesEnvCubemap( string material )
 	{
@@ -278,8 +283,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 
 		var outPath = Path.Combine( assetsRoot, target );
 		// v15 only changed materials with values for some hardware only (">=DX90" blocks, "srgb?" keys), v16 only those with
-		// $basealphaenvmapmask
-		var Marker = $"// Converted from Source material by MapPorter (materials v{(Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
+		// $basealphaenvmapmask, v17 only those with a glowing detail texture or $nofog
+		var glowDetail = kv.GetValueOrDefault( "$detailblendmode", "0" ).Trim() == "5" && kv.GetValueOrDefault( "$detail", "" ).Trim().Length > 0;
+		var Marker = $"// Converted from Source material by MapPorter (materials v{(glowDetail || Flag( "$nofog" ) ? 17 : Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
 		// v12 only changed $additive materials (they now also declare F_TRANSLUCENT), so v11 files of other materials still stand
 		var additiveMat = kv.TryGetValue( "$additive", out var addv ) && addv.Trim() is not ("" or "0");
 		// still good if it's from this version, from the file GMod uses, and none of its textures has gone missing
@@ -327,8 +333,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			}
 			if ( Flag( "$nocull" ) ) sb.AppendLine( "\tF_RENDER_BACKFACES 1" );
 			sb.AppendLine( "\tF_SELF_ILLUM 1" );
-			Line( sb, "TextureSelfIllumMask", "[1.000000 1.000000 1.000000 0.000000]" );
-			Line( sb, "g_flSelfIllumAlbedoFactor", "1" );
+			var glow = glowDetail ? GlowDetail( kv, Tex( "$basetexture", "" ) ) : null;
+			Line( sb, "TextureSelfIllumMask", glow ?? "[1.000000 1.000000 1.000000 0.000000]" );
+			Line( sb, "g_flSelfIllumAlbedoFactor", glow is null ? "1" : "0" );
 			Line( sb, "TextureRoughness", "[1.000000 1.000000 1.000000 0.000000]" );
 			Line( sb, "TextureMetalness", "[0.000000 0.000000 0.000000 0.000000]" );
 		}
@@ -365,7 +372,14 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			// colour) becomes the self-illum texture. A material that already self-illuminates gets it folded into its colour.
 			var envRefl = !alphaTest && !translucent && kv.ContainsKey( "$envmap" ) ? EnvTexture( shader, kv, !selfIllum ) : null;
 			Line( sb, "TextureColor", (selfIllum ? envRefl : null) ?? Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
-			if ( envRefl is not null && !selfIllum )
+			// $detailblendmode 5 adds the detail texture on top of the lit surface, unlit (TextureCombinePostLighting)
+			if ( glowDetail && !selfIllum && GlowDetail( kv, envRefl ) is { } glow )
+			{
+				sb.AppendLine( "\tF_SELF_ILLUM 1" );
+				Line( sb, "TextureSelfIllumMask", glow );
+				Line( sb, "g_flSelfIllumAlbedoFactor", "0" );
+			}
+			else if ( envRefl is not null && !selfIllum )
 			{
 				sb.AppendLine( "\tF_SELF_ILLUM 1" );
 				Line( sb, "TextureSelfIllumMask", envRefl );
@@ -400,6 +414,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 				Line( sb, "g_flOpacityScale", av.ToString( "0.###", CultureInfo.InvariantCulture ) );
 			}
 		}
+		if ( Flag( "$nofog" ) && shader is not "water" ) Line( sb, "g_bFogEnabled", "0" );
 		sb.AppendLine( "}" );
 		Directory.CreateDirectory( Path.GetDirectoryName( outPath )! );
 		File.WriteAllText( outPath, sb.ToString() );
@@ -427,6 +442,41 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		if ( data is null ) return null;
 		try { return Vtf.Decode( data ); }
 		catch ( Exception e ) when ( e is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentException ) { return null; }
+	}
+
+	/// <summary>A detail texture as the light it adds: tiled $detailscale times over the base texture's square, times
+	/// $detailblendfactor. On top of another texture (one MapPorter wrote) when there is one.</summary>
+	string? GlowDetail( Dictionary<string, string> kv, string? over )
+	{
+		float Num( string k, float d ) => kv.TryGetValue( k, out var v ) && float.TryParse( v.Trim().Trim( '[', ']' ).Split( ' ' )[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var f ) ? f : d;
+		var scale = Num( "$detailscale", 4 ); var factor = Num( "$detailblendfactor", 1 );
+		if ( scale <= 0 || factor <= 0 ) return null;
+		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( kv["$detail"] ), @"^materials/", "" ), ".vtf" );
+		var outRel = string.Create( CultureInfo.InvariantCulture, $"{vtf[..^4]}_glow_{scale:0.###}_{factor:0.###}" ).Replace( '.', 'p' ) + ".tga";
+		if ( over is not null ) outRel = $"{over[..^4]}_with_{Path.GetFileName( outRel )}";
+		var outPath = Path.Combine( assetsRoot, outRel );
+		if ( FromSameFile( outRel, vtf ) && File.Exists( outPath ) ) return outRel;
+		var under = over is null ? null : Vtf.ReadTga( Path.Combine( assetsRoot, over ) );
+		if ( over is not null && under is null ) return null;
+		if ( LoadVtf( kv["$detail"] ) is not { } img ) { Problems.Add( $"texture not found: {vtf}" ); return null; }
+		int w = Math.Clamp( (int)(img.Width * MathF.Max( 1, scale )), 4, 2048 ), h = Math.Clamp( (int)(img.Height * MathF.Max( 1, scale )), 4, 2048 );
+		if ( under is not null ) { w = Math.Max( w, under.Width ); h = Math.Max( h, under.Height ); }
+		var rgba = new byte[w * h * 4];
+		for ( var y = 0; y < h; y++ )
+			for ( var x = 0; x < w; x++ )
+			{
+				var s = (int)((x + 0.5f) / w * scale * img.Width) % img.Width; var t = (int)((y + 0.5f) / h * scale * img.Height) % img.Height;
+				int from = (t * img.Width + s) * 4, to = (y * w + x) * 4;
+				var at = under is null ? 0 : (y * under.Height / h * under.Width + x * under.Width / w) * 4;
+				for ( var c = 0; c < 3; c++ )
+					rgba[to + c] = factor == 1 && under is null ? img.Rgba[from + c]
+						: ToGamma( ToLinear( img.Rgba[from + c] ) * factor + (under is null ? 0 : ToLinear( under.Rgba[at + c] )) );
+				rgba[to + 3] = 255;
+			}
+		Directory.CreateDirectory( Path.GetDirectoryName( outPath )! );
+		Vtf.WriteTga( outPath, w, h, rgba, false );
+		TexturesWritten++;
+		return outRel;
 	}
 
 	/// <summary>Source's cubemap reflection, $envmaptint x mask x environment: on its own (reflectionOnly, for the

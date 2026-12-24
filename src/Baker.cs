@@ -97,7 +97,7 @@ static class Baker
 		/// <summary>Light the world from the lightmaps baked into the .bsp (GMod's own lighting) instead of an s&box bake.</summary>
 		public bool GmodLighting = true;
 		/// <summary>Apply the map's color_correction entities, as GMod does with its Color Correction video setting on.</summary>
-		public bool ColorCorrection;
+		public bool ColorCorrection = true;
 		/// <summary>s&box's install folder, to find the lightmap layout the editor saved for this map.</summary>
 		public string? SboxDir;
 		/// <summary>The lightmap layout file the editor saved, when given directly.</summary>
@@ -586,8 +586,7 @@ static class Baker
 							("Everywhere", (pflags & 1) != 0), ("StartSilent", (pflags & 16) != 0), ("Once", (pflags & 32) != 0) );
 						break;
 					case "color_correction":
-						// a player's video setting (mat_colorcorrection) in Source, and not showing in the GMod these maps are compared with
-						if ( !opt.ColorCorrection ) w( $"  color_correction {K( "filename" )} left out (--color-correction applies it)" );
+						if ( !opt.ColorCorrection ) w( $"  color_correction {K( "filename" )} left out (--no-color-correction)" );
 						else if ( ColorTable( scan, bsp.Name, K( "filename" ), assets ) is { } ccTable )
 							comp = Component( "MpPrtColorCorrection", ("TargetName", K( "targetname" ) ?? ""), ("TablePath", ccTable),
 								("MinFalloff", PN( "minfalloff", -1 )), ("MaxFalloff", PN( "maxfalloff", -1 )), ("MaxWeight", Math.Clamp( PN( "maxweight", 1 ), 0, 1 )),
@@ -913,6 +912,29 @@ static class Baker
 					particleCount++;
 					continue;
 				}
+				if ( cls == "func_precipitation" && (K( "preciptype" ) ?? "0") == "0" && mats.SpriteTexture( "particle/rain", false ) is { } drop )
+				{
+					// rain (CClient_Precipitation's tracers): renderamt is how much of it
+					var pm = world.Models[mi]; var pmin = pm.Mins; var pmax = pm.Maxs;
+					if ( IsCentered( world, mi ) ) { pmin += origin; pmax += origin; }
+					var density = (float.TryParse( K( "renderamt" ), System.Globalization.NumberStyles.Float, Inv, out var ramt ) ? Math.Clamp( ramt, 0, 255 ) : 255) / 255f * 0.001f;
+					var life = (pmax.Z - pmin.Z) / 425;
+					if ( density <= 0 || life <= 0 ) continue;
+					var levels = waterLevels.Where( l => l.Z > pmin.Z && l.Z < pmax.Z && l.Maxs.X > pmin.X && l.Mins.X < pmax.X && l.Maxs.Y > pmin.Y && l.Mins.Y < pmax.Y )
+						.SelectMany( l => new[] { l.Z, l.Mins.X, l.Mins.Y, l.Maxs.X, l.Maxs.Y } ).Select( F );
+					var rgo = GameObject( name, (pmin + pmax) / 2, Quaternion.Identity );
+					AddComponent( rgo, Component( "MpPrtRain", ("Mins", V3( pmin )), ("Maxs", V3( pmax )), ("Density", density), ("Water", string.Join( ",", levels )) ) );
+					var drops = GameObject( "rain", Vector3.Zero, Quaternion.Identity );
+					// as many as can be in the air at once around one player
+					AddComponent( drops, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", (int)Math.Clamp( 1500f * 1500 * density * life * 1.2f, 100, 10000 )), ("Lifetime", life),
+						("StartVelocity", 0), ("ApplyColor", true), ("ApplyAlpha", false), ("Tint", "1,1,1,1"), ("ApplyShape", false), ("Collision", false) ) );
+					AddComponent( drops, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( drop.Png )), ("Scale", 1), ("Additive", false), ("Lighting", false),
+						("Shadows", false), ("Opaque", false), ("FogStrength", 1), ("VelocityStretch", true), ("StretchTime", 0.1f) ) );
+					AddChild( rgo, drops );
+					AddChild( effectsGo, rgo );
+					particleCount++;
+					continue;
+				}
 				if ( cls is "trigger_multiple" or "trigger_once" or "trigger_teleport" or "trigger_hurt" )
 				{
 					// a touch volume that fires outputs, e.g. "door,Open" when someone walks up to a door
@@ -1204,12 +1226,17 @@ static class Baker
 		}
 		roots.Add( (JsonNode)overlayGo );
 
+		// leaf ambient cubes light everything else (moving props, players), in the lighting space the map's lightmaps use.
+		// A map compiled with only one of them gets the other, scaled to match its static props' own lighting.
+		var leafAmb = gmLight is { HasData: true } ? LeafAmbient.Load( bsp, world, gmLight.Hdr ) : null;
+
 		// ---- static props
 		var propsGo = GameObject( "Static Props", Vector3.Zero, Quaternion.Identity );
 		var staticProps = 0; var staticMissing = 0;
 		var propLight = new List<(Vector3 Mins, Vector3 Maxs, Vector3[] Cube)>();
 		var propCentres = new List<Vector3>(); // of propLight: the centre of the box s&box draws
 		var unlitProps = new Dictionary<string, int>();
+		int bumpedProps = 0, piecedProps = 0, pieceCount = 0;
 		foreach ( var sp in bsp.StaticPropInstances() )
 		{
 			var vmdl = models.Get( sp.Model, false, sp.Skin );
@@ -1222,24 +1249,43 @@ static class Baker
 			else vmdl = PvsModel( vmdl, sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Scale, sp.Model, sp.Skin );
 			var go = GameObject( Path.GetFileNameWithoutExtension( sp.Model ), sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ) );
 			if ( sp.Scale != 1 ) go["Scale"] = $"{F( sp.Scale )},{F( sp.Scale )},{F( sp.Scale )}";
-			AddComponent( go, Component( "Sandbox.ModelRenderer", ("Model", vmdl), ("RenderType", "On"), ("Tint", "1,1,1,1"), ("MaterialGroup", EnvGroup( vmdl, IllumAt( sp.Model, sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Scale ) )) ) );
+			var spRot = FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z );
 			var propInSky = InSky( sp.Origin + new Vector3( 0, 0, 4 ) );
+			// GMod lights static props with vrad's per-vertex colours (sp_N.vhv in the map), not the world's lightmaps. The
+			// engine can't use them with a normal map: it lights those props like any other model
+			var bumped = leafAmb is not null && models.UsesNormalMap( sp.Model );
+			var vhv = gmLight is { HasData: true } && !propInSky ? (gmLight.Hdr ? scan.Read( $"sp_hdr_{sp.Index}.vhv" ) : null) ?? scan.Read( $"sp_{sp.Index}.vhv" ) : null;
+			var vertexLight = vhv is not null && !bumped ? models.StaticLighting( sp.Model, vhv ) : null;
+			var parts = vertexLight is not null ? models.Pieces( vmdl, sp.Scale ) : [];
+			if ( parts.Count == 0 ) AddComponent( go, Component( "Sandbox.ModelRenderer", ("Model", vmdl), ("RenderType", "On"), ("Tint", "1,1,1,1"), ("MaterialGroup", EnvGroup( vmdl, IllumAt( sp.Model, sp.Origin, spRot, sp.Scale ) )) ) );
+			else piecedProps++;
+			foreach ( var part in parts )
+			{
+				var pgo = GameObject( Path.GetFileNameWithoutExtension( part.Vmdl ), Vector3.Zero, Quaternion.Identity );
+				AddComponent( pgo, Component( "Sandbox.ModelRenderer", ("Model", part.Vmdl), ("RenderType", "On"), ("Tint", "1,1,1,1"), ("MaterialGroup", EnvGroup( part.Vmdl, IllumAt( sp.Model, sp.Origin, spRot, sp.Scale ) )) ) );
+				AddChild( go, pgo );
+				if ( models.Shape( part.Vmdl ) is not { } partShape ) continue;
+				if ( (ModelConverter.LightCube( vertexLight!.Where( v => part.Points.Contains( ModelConverter.PointKey( v.P ) ) ), spRot, sp.Origin, sp.Scale )
+					?? ModelConverter.LightCube( vertexLight!, spRot, sp.Origin, sp.Scale )) is not { } pc ) continue;
+				propLight.Add( pc );
+				propCentres.Add( sp.Origin + Vector3.Transform( partShape.Center * sp.Scale, spRot ) );
+				pieceCount++;
+			}
 			if ( sp.Solid != 0 && !propInSky ) AddComponent( go, Component( "Sandbox.ModelCollider", ("Model", vmdl), ("Static", true), ("IsTrigger", false) ) );
 			AddChild( propInSky ? sky3d : propsGo, go );
 			staticProps++;
-			// GMod lights static props with vrad's per-vertex colours (sp_N.vhv in the map), not the world's lightmaps
-			if ( gmLight is { HasData: true } && !propInSky )
+			if ( gmLight is { HasData: true } && !propInSky && parts.Count == 0 )
 			{
-				var vhv = (gmLight.Hdr ? scan.Read( $"sp_hdr_{sp.Index}.vhv" ) : null) ?? scan.Read( $"sp_{sp.Index}.vhv" );
-				if ( vhv is not null && models.StaticLighting( sp.Model, vhv, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Origin, sp.Scale ) is { } pl )
+				if ( vertexLight is not null && ModelConverter.LightCube( vertexLight, spRot, sp.Origin, sp.Scale ) is { } pl )
 				{
 					propLight.Add( pl );
-					propCentres.Add( models.Shape( vmdl ) is { } ps ? sp.Origin + Vector3.Transform( ps.Center * sp.Scale, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ) ) : (pl.Mins + pl.Maxs) / 2 );
+					propCentres.Add( models.Shape( vmdl ) is { } ps ? sp.Origin + Vector3.Transform( ps.Center * sp.Scale, spRot ) : (pl.Mins + pl.Maxs) / 2 );
 				}
 				else
 				{
-					unlitProps[sp.Model] = unlitProps.GetValueOrDefault( sp.Model ) + 1 + (vhv is null ? 1000 : 0);
-					dynProps.Add( (sp.Origin, FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z ), sp.Model, sp.Scale, null, vmdl, false) );
+					if ( bumped ) bumpedProps++;
+					else unlitProps[sp.Model] = unlitProps.GetValueOrDefault( sp.Model ) + 1 + (vhv is null ? 1000 : 0);
+					dynProps.Add( (sp.Origin, spRot, sp.Model, sp.Scale, sp.LightAt, vmdl, false) );
 				}
 			}
 		}
@@ -1247,14 +1293,11 @@ static class Baker
 		// copies of shiny models' materials for the env_cubemap each one sits by
 		foreach ( var (vmdl, groups) in envGroups ) models.SetMaterialGroups( vmdl, groups.Select( g => (g.Key, g.Value) ) );
 		if ( envGroups.Count > 0 ) w( $"  cubemap reflections: {envGroups.Count} shiny models, {envGroups.Sum( g => g.Value.Count )} cubemap copies" );
-		// leaf ambient cubes light everything else (moving props, players), in the lighting space the map's lightmaps use.
-		// A map compiled with only one of them gets the other, scaled to match its static props' own lighting.
-		var leafAmb = gmLight is { HasData: true } ? LeafAmbient.Load( bsp, world, gmLight.Hdr ) : null;
 		// the engine adds the map's compiled lights to models at run time on top of the leaf ambient (bounced light only)
 		var mlights = gmLight is { HasData: true } ? BspWorld.ReadLights( bsp, gmLight.Hdr ? 54 : 15 ) : [];
 		// a switchable light that starts off gives models nothing; it's a realtime light once the map turns it on
 		mlights = mlights.Where( l => gmLight!.OnStyles.Contains( l.Style ) ).ToArray();
-		var direct = mlights.Length > 0 ? new ModelLighting( world, mlights ) : null;
+		var direct = mlights.Length > 0 ? new ModelLighting( world, mlights, gmLight!.Hdr ) : null;
 		foreach ( var rope in ropes )
 		{
 			if ( mats.RopeTexture( rope.Material ) is not { } rtex ) { skipped["rope (material missing)"] = skipped.GetValueOrDefault( "rope (material missing)" ) + 1; continue; }
@@ -1381,7 +1424,8 @@ static class Baker
 			var sameCentre = 0;
 			var propVols = new List<(string Name, Vector3 Centre, Vector3[] Cube)>();
 			for ( var pi = 0; pi < propLight.Count; pi++ ) propVols.Add( ("prop_light", propCentres[pi], propLight[pi].Cube) );
-			if ( propLight.Count > 0 ) w( $"  GMod static prop lighting: {propLight.Count} of {staticProps} props" );
+			if ( propLight.Count > 0 ) w( $"  GMod static prop lighting: {propLight.Count - pieceCount + piecedProps} of {staticProps} props" + (piecedProps > 0 ? $", {piecedProps} big ones in {pieceCount} pieces" : "") );
+			if ( bumpedProps > 0 ) w( $"  {bumpedProps} static props with normal maps are lit as models, as the engine does" );
 			foreach ( var (m, n) in unlitProps ) w( $"    no GMod lighting: {m} x{n % 1000}" + (n >= 1000 ? " (no light file in the map)" : " (light file doesn't match the model)") );
 			if ( Environment.GetEnvironmentVariable( "MP_PROBE" ) is { Length: > 0 } probeAt )
 				foreach ( var pa in probeAt.Split( ';' ) )

@@ -365,9 +365,9 @@ sealed class ModelConverter( ScanResult content, string assetsRoot, MaterialConv
 		return list.ToArray();
 	}
 
-	/// <summary>A static prop's GMod lighting (vrad's per-vertex colours, sp_N.vhv) as an ambient cube in s&box order
-	/// +X +Y +Z -X -Y -Z, plus the prop's world bounds. Null when the files don't match.</summary>
-	public (Vector3 Mins, Vector3 Maxs, Vector3[] Cube)? StaticLighting( string mdlPath, byte[] vhv, Quaternion rot, Vector3 origin, float scale )
+	/// <summary>A static prop's GMod lighting: vrad's colour for each vertex (sp_N.vhv), with where the vertex is and faces in
+	/// the model. Null when the files don't match.</summary>
+	public List<(Vector3 P, Vector3 N, Vector3 Light)>? StaticLighting( string mdlPath, byte[] vhv )
 	{
 		var basePath = mdlPath.EndsWith( ".mdl" ) ? mdlPath[..^4] : mdlPath;
 		var mdl = content.Read( basePath + ".mdl" );
@@ -390,9 +390,7 @@ sealed class ModelConverter( ScanResult content, string assetsRoot, MaterialConv
 		var vtxBodyOffset = BitConverter.ToInt32( vtx, 32 );
 		int numBodyParts = BitConverter.ToInt32( mdl, 232 ), bodyPartIdx = BitConverter.ToInt32( mdl, 236 );
 		var mdlVersion = BitConverter.ToInt32( mdl, 4 );
-		var faceSum = new Vector3[6];
-		var faceW = new float[6];
-		var mins = new Vector3( float.MaxValue ); var maxs = new Vector3( float.MinValue );
+		var samples = new List<(Vector3, Vector3, Vector3)>();
 		var entry = 0;
 		// vrad's order: body part, model, LOD, mesh, strip group; one vertex colour per strip group vertex
 		for ( var bp = 0; bp < Math.Min( numBodyParts, vtxBodyParts ); bp++ )
@@ -441,20 +439,34 @@ sealed class ModelConverter( ScanResult content, string assetsRoot, MaterialConv
 								// b, g, r, a; vertex light space: (linear ^ 1/2.2) / 2 for overbright 2
 								var o = hOff + k * 4;
 								var c = new Vector3( Lin( vhv[o + 2] ), Lin( vhv[o + 1] ), Lin( vhv[o] ) );
-								var n = Vector3.Transform( verts[gi].N, rot );
-								var wp = origin + Vector3.Transform( verts[gi].P * scale, rot );
-								mins = Vector3.Min( mins, wp ); maxs = Vector3.Max( maxs, wp );
-								var sq = n * n;
-								// Source's ambient cube: each axis' face on the normal's side, weighted by the squared component
-								int fx = n.X >= 0 ? 0 : 3, fy = n.Y >= 0 ? 1 : 4, fz = n.Z >= 0 ? 2 : 5;
-								faceSum[fx] += c * sq.X; faceW[fx] += sq.X;
-								faceSum[fy] += c * sq.Y; faceW[fy] += sq.Y;
-								faceSum[fz] += c * sq.Z; faceW[fz] += sq.Z;
+								samples.Add( (verts[gi].P, verts[gi].N, c) );
 							}
 						}
 					}
 				}
 			}
+		}
+		return samples;
+	}
+
+	/// <summary>The ambient cube, in s&box order +X +Y +Z -X -Y -Z, that lights a prop closest to its own vertex colours,
+	/// plus the vertices' world bounds.</summary>
+	public static (Vector3 Mins, Vector3 Maxs, Vector3[] Cube)? LightCube( IEnumerable<(Vector3 P, Vector3 N, Vector3 Light)> samples, Quaternion rot, Vector3 origin, float scale )
+	{
+		var faceSum = new Vector3[6];
+		var faceW = new float[6];
+		var mins = new Vector3( float.MaxValue ); var maxs = new Vector3( float.MinValue );
+		foreach ( var (p, normal, c) in samples )
+		{
+			var n = Vector3.Transform( normal, rot );
+			var wp = origin + Vector3.Transform( p * scale, rot );
+			mins = Vector3.Min( mins, wp ); maxs = Vector3.Max( maxs, wp );
+			var sq = n * n;
+			// Source's ambient cube: each axis' face on the normal's side, weighted by the squared component
+			int fx = n.X >= 0 ? 0 : 3, fy = n.Y >= 0 ? 1 : 4, fz = n.Z >= 0 ? 2 : 5;
+			faceSum[fx] += c * sq.X; faceW[fx] += sq.X;
+			faceSum[fy] += c * sq.Y; faceW[fy] += sq.Y;
+			faceSum[fz] += c * sq.Z; faceW[fz] += sq.Z;
 		}
 		var totalW = 0f; var total = Vector3.Zero;
 		for ( var f = 0; f < 6; f++ ) { total += faceSum[f]; totalW += faceW[f]; }
@@ -464,6 +476,162 @@ sealed class ModelConverter( ScanResult content, string assetsRoot, MaterialConv
 		// faces the model barely shows take the average, like GMod would never sample them
 		for ( var f = 0; f < 6; f++ ) cube[f] = faceW[f] > 1 ? faceSum[f] / faceW[f] : mean;
 		return (mins, maxs, cube);
+	}
+
+	readonly Dictionary<string, List<ModelPiece>> pieces = new( StringComparer.Ordinal );
+	// a static prop bigger than this is lit in pieces about this big
+	const float PieceSize = 512;
+	const int MaxPieces = 64;
+
+	/// <summary>A big model cut into pieces, for a static prop whose own lighting differs from one end to the other: s&box
+	/// lights a model by one ambient cube, so a building in one piece would be as dark at its lamps as at its back. Cut
+	/// between parts that don't touch where it can be, so that no seam shows. Empty when the model is small.</summary>
+	public List<ModelPiece> Pieces( string vmdlRel, float scale )
+	{
+		if ( pieces.TryGetValue( vmdlRel, out var known ) ) return known;
+		var result = pieces[vmdlRel] = [];
+		if ( Shape( vmdlRel ) is not { } shape ) return result;
+		var extent = (shape.Maxs - shape.Mins) * scale;
+		if ( MathF.Max( extent.X, MathF.Max( extent.Y, extent.Z ) ) <= PieceSize * 1.5f ) return result;
+		if ( System.Text.RegularExpressions.Regex.Match( File.ReadAllText( Path.Combine( assetsRoot, vmdlRel ) ), "filename = \"(.+?\\.obj)\"" ) is not { Success: true } m ) return result;
+		var objPath = Path.Combine( assetsRoot, m.Groups[1].Value );
+
+		var pos = new List<Vector3>();
+		List<string> vLines = [], vnLines = [], vtLines = [];
+		var faces = new List<(string Use, int[] V)>();
+		var use = "";
+		foreach ( var line in File.ReadLines( objPath ) )
+		{
+			if ( line.StartsWith( "usemtl " ) ) { use = line; continue; }
+			if ( line.StartsWith( "f " ) )
+			{
+				faces.Add( (use, line.Split( ' ', StringSplitOptions.RemoveEmptyEntries ).Skip( 1 ).Select( c => int.Parse( c[..c.IndexOf( '/' )], Inv ) - 1 ).ToArray()) );
+				continue;
+			}
+			// a vertex's position, normal and texture coordinate share one number
+			if ( line.StartsWith( "vn " ) ) vnLines.Add( line );
+			else if ( line.StartsWith( "vt " ) ) vtLines.Add( line );
+			else if ( line.StartsWith( "v " ) )
+			{
+				vLines.Add( line );
+				// the .obj is y up: its y z x are the model's
+				var t = line.Split( ' ' );
+				pos.Add( new Vector3( float.Parse( t[3], Inv ), float.Parse( t[1], Inv ), float.Parse( t[2], Inv ) ) );
+			}
+		}
+		if ( vnLines.Count != pos.Count || vtLines.Count != pos.Count ) return result;
+
+		// parts: triangles joined through corners at the same spot
+		var spot = new Dictionary<(int, int, int), int>();
+		var parent = new int[pos.Count];
+		for ( var i = 0; i < pos.Count; i++ )
+		{
+			var k = PointKey( pos[i] );
+			if ( !spot.TryGetValue( k, out var first ) ) spot[k] = first = i;
+			parent[i] = first;
+		}
+		int Find( int i ) { while ( parent[i] != i ) i = parent[i] = parent[parent[i]]; return i; }
+		foreach ( var f in faces ) for ( var i = 1; i < f.V.Length; i++ ) parent[Find( f.V[i] )] = Find( f.V[0] );
+		var box = new Dictionary<int, (Vector3 Min, Vector3 Max)>();
+		foreach ( var f in faces )
+			foreach ( var v in f.V )
+			{
+				var r = Find( v );
+				var b = box.TryGetValue( r, out var had ) ? had : (new Vector3( float.MaxValue ), new Vector3( float.MinValue ));
+				box[r] = (Vector3.Min( b.Item1, pos[v] ), Vector3.Max( b.Item2, pos[v] ));
+			}
+
+		// small parts go by where their middle is; a part much bigger than a piece is cut across
+		List<List<int>> groups;
+		var cell = PieceSize / scale;
+		for ( ; ; cell *= 1.5f )
+		{
+			var byCell = new Dictionary<(int, int, int, int), List<int>>();
+			for ( var i = 0; i < faces.Count; i++ )
+			{
+				var r = Find( faces[i].V[0] );
+				var size = box[r].Max - box[r].Min;
+				var big = MathF.Max( size.X, MathF.Max( size.Y, size.Z ) ) > cell * 3;
+				var at = big ? faces[i].V.Aggregate( Vector3.Zero, ( a, v ) => a + pos[v] ) / faces[i].V.Length : (box[r].Min + box[r].Max) / 2;
+				var c = at / (big ? cell * 2 : cell);
+				var key = ((int)MathF.Floor( c.X ), (int)MathF.Floor( c.Y ), (int)MathF.Floor( c.Z ), big ? r + 1 : 0);
+				if ( !byCell.TryGetValue( key, out var list ) ) byCell[key] = list = [];
+				list.Add( i );
+			}
+			groups = byCell.Values.ToList();
+			if ( groups.Count <= MaxPieces ) break;
+		}
+		// s&box tells them apart by the middle of their boxes: those that share one stay together
+		for ( var i = 0; i < groups.Count; i++ )
+			for ( var j = groups.Count - 1; j > i; j-- )
+				if ( Vector3.Distance( Middle( groups[i] ), Middle( groups[j] ) ) * scale < 2 ) { groups[i].AddRange( groups[j] ); groups.RemoveAt( j ); }
+		if ( groups.Count < 2 ) return result;
+
+		Vector3 Middle( List<int> g )
+		{
+			var lo = new Vector3( float.MaxValue ); var hi = new Vector3( float.MinValue );
+			foreach ( var i in g ) foreach ( var v in faces[i].V ) { lo = Vector3.Min( lo, pos[v] ); hi = Vector3.Max( hi, pos[v] ); }
+			return (lo + hi) / 2;
+		}
+
+		var materials = ModelMaterials( vmdlRel ).Select( x => x.Vmat ).ToList();
+		for ( var g = 0; g < groups.Count; g++ )
+		{
+			var obj = new StringBuilder( "# part of a Source model, by MapPorter\n" ); var tris = new StringBuilder();
+			var number = new Dictionary<int, int>();
+			string? last = null;
+			foreach ( var i in groups[g].Order() )
+			{
+				if ( faces[i].Use != last ) tris.Append( last = faces[i].Use ).Append( '\n' );
+				tris.Append( 'f' );
+				foreach ( var v in faces[i].V )
+				{
+					if ( !number.TryGetValue( v, out var n ) )
+					{
+						number[v] = n = number.Count + 1;
+						obj.Append( vLines[v] ).Append( '\n' ).Append( vnLines[v] ).Append( '\n' ).Append( vtLines[v] ).Append( '\n' );
+					}
+					tris.Append( $" {n}/{n}/{n}" );
+				}
+				tris.Append( '\n' );
+			}
+			obj.Append( tris );
+			var rel = $"{vmdlRel[..^5]}_piece{g}";
+			var objOut = Path.Combine( assetsRoot, rel + ".obj" ); var vmdlOut = Path.Combine( assetsRoot, rel + ".vmdl" );
+			if ( !File.Exists( objOut ) || File.ReadAllText( objOut ) != obj.ToString() || !File.Exists( vmdlOut ) )
+			{
+				File.WriteAllText( objOut, obj.ToString() );
+				WriteVmdl( vmdlOut, rel + ".obj", materials, false, "default", false );
+				ModelsWritten++;
+			}
+			result.Add( new ModelPiece( rel + ".vmdl", groups[g].SelectMany( i => faces[i].V ).Select( v => PointKey( pos[v] ) ).ToHashSet() ) );
+		}
+		return result;
+	}
+
+	/// <summary>A point of a model, the same for vertices that sit on one another.</summary>
+	public static (int, int, int) PointKey( Vector3 p ) => ((int)MathF.Round( p.X * 16 ), (int)MathF.Round( p.Y * 16 ), (int)MathF.Round( p.Z * 16 ));
+
+	readonly Dictionary<string, bool> normalMapped = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>Whether any material of a model, in any of its skins, has a normal map or phong shading: the engine then
+	/// leaves out vrad's per-vertex lighting (STUDIOHDR_FLAGS_USES_BUMPMAPPING).</summary>
+	public bool UsesNormalMap( string mdlPath )
+	{
+		if ( normalMapped.TryGetValue( mdlPath, out var known ) ) return known;
+		var found = false;
+		if ( content.Read( mdlPath.EndsWith( ".mdl" ) ? mdlPath : mdlPath + ".mdl" ) is { } mdl )
+		{
+			var (cds, textures) = Scanner.MdlMaterials( mdl );
+			foreach ( var t in textures )
+				foreach ( var cd in cds.Count > 0 ? cds : [""] )
+				{
+					if ( mats.HasNormalMap( Paths.Norm( cd.Length > 0 ? cd.TrimEnd( '/' ) + "/" + t : t ) ) is not { } has ) continue;
+					found |= has;
+					break;
+				}
+		}
+		return normalMapped[mdlPath] = found;
 	}
 
 	/// <summary>A model's illumination origin and hull, from its .mdl header.</summary>
@@ -996,6 +1164,9 @@ sealed record AnimatedModel( List<(int Bone, string Vmdl)> Parts, int[] Parents,
 }
 
 /// <summary>A converted model's box and a spread of its vertices, in model space.</summary>
+/// <summary>A part of a big model as a model of its own, and the points its triangles use.</summary>
+sealed record ModelPiece( string Vmdl, HashSet<(int, int, int)> Points );
+
 sealed record ModelShape( Vector3 Mins, Vector3 Maxs, List<(Vector3 P, Vector3 N)> Vertices )
 {
 	public Vector3 Center => (Mins + Maxs) / 2;

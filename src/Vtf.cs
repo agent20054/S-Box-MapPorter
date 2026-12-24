@@ -234,6 +234,24 @@ static class Vtf
 	}
 
 	/// <summary>Uncompressed 32-bit TGA, top-left origin.</summary>
+	/// <summary>A texture that WriteTga wrote.</summary>
+	public static Image? ReadTga( string path )
+	{
+		if ( !File.Exists( path ) ) return null;
+		var d = File.ReadAllBytes( path );
+		if ( d.Length < 18 || d[2] != 2 || d[17] >> 4 != 2 || d[16] is not (24 or 32) ) return null;
+		int w = d[12] | d[13] << 8, h = d[14] | d[15] << 8, bpp = d[16] / 8;
+		if ( d.Length < 18 + w * h * bpp ) return null;
+		var rgba = new byte[w * h * 4];
+		for ( var i = 0; i < w * h; i++ )
+		{
+			var s = 18 + i * bpp;
+			rgba[i * 4] = d[s + 2]; rgba[i * 4 + 1] = d[s + 1]; rgba[i * 4 + 2] = d[s];
+			rgba[i * 4 + 3] = bpp == 4 ? d[s + 3] : (byte)255;
+		}
+		return new Image( w, h, rgba, bpp == 4, false, 0 );
+	}
+
 	public static void WriteTga( string path, int w, int h, byte[] rgba, bool alpha = true )
 	{
 		Directory.CreateDirectory( Path.GetDirectoryName( path )! );

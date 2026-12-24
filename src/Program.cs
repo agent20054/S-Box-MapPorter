@@ -11,7 +11,7 @@ string? command = null, target = null, gmod = null, outFile = null, mapFilter = 
 var noWorkshop = false;
 var propOpt = new PropPack.Options();
 var content = new List<string>();
-bool dryRun = false, reindex = false, interactive = false, noFlip = false, colorCorrection = false;
+bool dryRun = false, reindex = false, interactive = false, noFlip = false, colorCorrection = true;
 
 if ( args.Length == 2 && args[0] == "debug" ) { DebugTool.Run( args[1] ); return 0; }
 for ( var i = 0; i < argsList.Count; i++ )
@@ -66,7 +66,7 @@ else Console.WriteLine( $"Garry's Mod: {gmod}" );
 
 if ( command is "bake" or "props" )
 {
-	project ??= SboxInstall.ChooseProject( interactive ? Ask : null, command == "bake" ? "[--color-correction] [--no-normal-flip] [--sbox <folder>] [--lightmap-uvs <file>]" : "" );
+	project ??= SboxInstall.ChooseProject( interactive ? Ask : null, command == "bake" ? "[--no-color-correction] [--no-normal-flip] [--sbox <folder>] [--lightmap-uvs <file>]" : "" );
 	if ( project is null ) { Console.WriteLine( "Which s&box project? Pass --project \"<folder with the .sbproj>\"." ); return Pause( 1 ); }
 	if ( !Directory.Exists( project ) ) { Console.WriteLine( $"s&box project not found: {project}. Pass --project \"<folder with the .sbproj>\"." ); return Pause( 1 ); }
 	Console.WriteLine( $"s&box project: {project}" );
@@ -207,7 +207,8 @@ string? SetOption( string option, string? value )
 		case "--gmod": gmod = value; break;
 		case "--project": project = value; break;
 		case "--no-normal-flip": noFlip = true; break;
-		case "--color-correction": colorCorrection = true; break;
+		case "--no-color-correction": colorCorrection = false; break;
+		case "--color-correction": break; // on by itself now
 		case "--content": content.Add( value! ); break;
 		case "--out": outFile = value; break;
 		case "--sbox": sboxDir = value; break;
@@ -257,7 +258,7 @@ partial class Program
 		  --no-workshop         ignore workshop addons           --content <folder>   extra GMod content (repeatable)
 		  --cache <folder>      where addons are unpacked        --map <text>         only maps with this in their name
 		  --reindex             re-read Garry's Mod's files      --out <file>         save the report
-		  --color-correction    apply the map's colour grading   --no-normal-flip     leave normal maps as they are
+		  --no-color-correction leave out the map's colour grading   --no-normal-flip     leave normal maps as they are
 		  --lightmap-uvs <file> use this lightmap layout file    --dry-run            pack: show, don't write
 		  props: --valve include|skip|only  --exclude <path>  --list-id <id>  --list-name <name>  --sort <number>
 

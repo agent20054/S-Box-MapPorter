@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 
-// Runtime behaviour for effects converted from Source maps by MapPorter: screen shakes, particles, falling snow, the sun's
+// Runtime behaviour for effects converted from Source maps by MapPorter: screen shakes, particles, falling snow and rain, the sun's
 // glow and point_message texts. Kept apart from MpPrtEntities.csx, in the same plain C#.
 
 /// <summary>env_shake: shakes the view of a player near it when told to (UTIL_ScreenShake: less with distance, and only
@@ -121,6 +121,106 @@ public class MpPrtSnowfall : Component
 			emitter.Rate = new ParticleFloat( rate, rate );
 		}
 		if ( emitter.Enabled != any ) emitter.Enabled = any;
+	}
+}
+
+/// <summary>func_precipitation, rain (CClient_Precipitation in Source): drops start in a square 1500 units across, up to 512
+/// units above the player and never above the volume, unless something is over that spot. Each falls 600 units a second with a
+/// little drift, drawn as a streak a tenth of a second long, and ends at the first thing under it.</summary>
+public class MpPrtRain : Component
+{
+	[Property] public Vector3 Mins { get; set; }
+	[Property] public Vector3 Maxs { get; set; }
+	/// <summary>Drops per square unit each second: renderamt 255 is 0.001.</summary>
+	[Property] public float Density { get; set; }
+	/// <summary>Water surfaces the rain ends at: height, least x and y, greatest x and y, for each.</summary>
+	[Property] public string Water { get; set; } = "";
+
+	const float Across = 1500;
+	const float Speed = 600;
+	const float Drift = 130;
+
+	ParticleEffect effect;
+	float[] water;
+	float left;
+
+	protected override void OnUpdate()
+	{
+		if ( Scene.IsEditor || Scene.Camera == null ) return;
+		if ( effect == null ) effect = GameObject.Components.Get<ParticleEffect>( FindMode.EverythingInSelfAndDescendants );
+		if ( effect == null ) return;
+		Vector3 eye = Scene.Camera.WorldPosition;
+		Fall( eye );
+		Emit( eye );
+	}
+
+	/// <summary>Ends the drops that have landed, and sizes the rest: never thinner than a pixel, but fainter instead.</summary>
+	void Fall( Vector3 eye )
+	{
+		float half = Screen.Width * 0.5f;
+		if ( half < 1 ) half = 1;
+		foreach ( Particle p in effect.Particles )
+		{
+			// HitPos is where it lands, set when it starts
+			if ( p.Position.z <= p.HitPos.z ) { p.Kill(); continue; }
+			float width = 0.5f;
+			float alpha = 0.4f;
+			float pixels = width * half / Math.Max( 1, p.Position.Distance( eye ) );
+			if ( pixels < 1 )
+			{
+				alpha *= pixels;
+				width /= pixels;
+			}
+			p.Size = new Vector3( width, width, width );
+			p.Alpha = MathF.Pow( alpha, 0.8f );
+		}
+	}
+
+	void Emit( Vector3 eye )
+	{
+		float feet = eye.z - 64;
+		float top = Math.Min( Maxs.z, feet + 512 );
+		float x0 = Math.Max( Mins.x, eye.x - Across * 0.5f );
+		float y0 = Math.Max( Mins.y, eye.y - Across * 0.5f );
+		float x1 = Math.Min( Maxs.x, eye.x + Across * 0.5f );
+		float y1 = Math.Min( Maxs.y, eye.y + Across * 0.5f );
+		if ( x0 >= x1 || y0 >= y1 || top <= Mins.z ) { left = 0; return; }
+
+		left += (x1 - x0) * (y1 - y0) * Math.Min( Density, 0.01f ) * Math.Min( Time.Delta, 0.075f );
+		int count = (int)left;
+		left -= count;
+		float life = (Maxs.z - Mins.z) / 425;
+		for ( int i = 0; i < count && !effect.IsFull; i++ )
+		{
+			Vector3 from = new Vector3( Game.Random.Float( x0, x1 ), Game.Random.Float( y0, y1 ), top );
+			// under a roof: no rain here
+			SceneTraceResult up = Scene.Trace.Ray( from.WithZ( feet + 36 ), from ).WithoutTags( "player" ).Run();
+			if ( up.Hit || up.StartedSolid ) continue;
+			Vector3 velocity = new Vector3( Game.Random.Float( -Drift, Drift ), Game.Random.Float( -Drift, Drift ), -Speed );
+			Vector3 to = from + velocity * life;
+			SceneTraceResult down = Scene.Trace.Ray( from, to ).WithoutTags( "player" ).Run();
+			Vector3 end = down.Hit ? down.HitPosition : to;
+			Particle p = effect.Emit( from );
+			if ( p == null ) return;
+			p.Velocity = velocity;
+			p.HitPos = end.WithZ( Math.Max( end.z, WaterUnder( from, end ) ) );
+			p.Size = Vector3.Zero;
+			p.Alpha = 0;
+		}
+	}
+
+	float WaterUnder( Vector3 from, Vector3 end )
+	{
+		if ( water == null )
+		{
+			string[] parts = Water.Split( new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries );
+			water = new float[parts.Length];
+			for ( int i = 0; i < parts.Length; i++ ) water[i] = float.Parse( parts[i], System.Globalization.CultureInfo.InvariantCulture );
+		}
+		float best = end.z;
+		for ( int i = 0; i + 4 < water.Length; i += 5 )
+			if ( water[i] < from.z && water[i] > best && end.x >= water[i + 1] && end.y >= water[i + 2] && end.x <= water[i + 3] && end.y <= water[i + 4] ) best = water[i];
+		return best;
 	}
 }
 

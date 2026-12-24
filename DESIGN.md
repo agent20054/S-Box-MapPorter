@@ -94,7 +94,7 @@ Compared the tester's GMod and s&box screenshots of the main entrance, pixel by 
 1. **Too dark / too saturated, two causes.**
    - The map's `color_correction` isn't showing in the tester's GMod: the unlit sky texture is on screen with its exact file colours.
      (It's the player setting mat_colorcorrection, or the file, a raw table named .vtf, not loading. Which one is unknown.)
-     v117 applied it. Now off unless `--color-correction` is given.
+     v117 applied it. Now off unless `--color-correction` is given. (v134: on again, see there.)
    - LDR lightmaps: the engine stores them with a 2.2 gamma at half brightness (mathlib lineartolightmap), the shader's sampler
      undoes that with the sRGB curve (EnableSRGBRead on SHADER_SAMPLER1 for HDR_TYPE_NONE), times LIGHT_MAP_SCALE 2^2.2. The two
      curves differ in the dark: 0.022 becomes 0.037, 0.176 becomes 0.194. GmodLighting.AsDrawn does this per luxel, clamp included.
@@ -246,3 +246,17 @@ does it at up to 60,000 spots on the floors (at 36 and 60 units up), and the blo
 again, down to 32 units or until the budget (1,000,000 probes) is used. Only probes near those spots are traced; the others keep the
 coarser block's light. Finer blocks have a higher priority. The log says how many spots are still under half as bright as in GMod.
 rp_republic_base: 0.1% of spots, and an average difference of 1.5 of 255. A room threshold keeps its own volume only where that is finer.
+
+## v134 (2026-12-24): matching the workshop screenshots
+
+The map maker's own GMod screenshots were compared with s&box ones from the same places. Every fix copies an engine rule.
+- **Colour correction is on by default** (`--no-color-correction` leaves it out). Applying the map's table to the s&box
+  screenshots gives the average colour of the GMod ones, so the maker saw the map with it.
+- **Lights reach as far as the engine lets them.** `ComputeLightRadius`: a light with no set distance ends where its intensity
+  falls to 0.03 (0.015 in HDR), or at 2000 units when it has no falloff. MapPorter let them reach 16384, which made models too
+  light. The ambient cube for a model's direct lights is a least-squares fit of the light on every side.
+- **Static props with a normal map or phong are lit as models.** The engine can't use vrad's vertex colours with them.
+- **Big static props are cut into pieces** (`ModelConverter.Pieces`), because s&box lights a model by one ambient cube. Each piece
+  has the cube that fits its own vertex colours. Collision stays on the whole model.
+- **Rain**: `func_precipitation` type 0 becomes `MpPrtRain`, a port of the engine's client effect (around the camera only).
+- **`$detailblendmode 5`** adds the detail texture unlit, as self-illumination. **`$nofog`** turns fog off for the material.

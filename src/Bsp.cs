@@ -102,7 +102,8 @@ sealed class Bsp
 		return names;
 	}
 
-	public readonly record struct StaticProp( string Model, System.Numerics.Vector3 Origin, System.Numerics.Vector3 Angles, int Solid, int Skin, float Scale, int Index );
+	public readonly record struct StaticProp( string Model, System.Numerics.Vector3 Origin, System.Numerics.Vector3 Angles, int Solid, int Skin, float Scale, int Index,
+		System.Numerics.Vector3? LightAt );
 
 	/// <summary>Every static prop placement (sprp game lump, versions 4 to 11+).</summary>
 	public List<StaticProp> StaticPropInstances()
@@ -138,7 +139,9 @@ sealed class Bsp
 				var type = BitConverter.ToUInt16( blob, b + 24 );
 				var scale = version >= 11 && size >= 80 ? BitConverter.ToSingle( blob, b + 76 ) : 1f;
 				if ( type >= names.Length ) continue;
-				list.Add( new StaticProp( names[type], V( b ), V( b + 12 ), blob[b + 30], BitConverter.ToInt32( blob, b + 32 ), scale is > 0.01f and < 100 ? scale : 1, j ) );
+				list.Add( new StaticProp( names[type], V( b ), V( b + 12 ), blob[b + 30], BitConverter.ToInt32( blob, b + 32 ), scale is > 0.01f and < 100 ? scale : 1, j,
+					// STATIC_PROP_USE_LIGHTING_ORIGIN: lit from a point the mapper chose
+					(blob[b + 31] & 2) != 0 && size >= 56 ? V( b + 44 ) : null ) );
 			}
 		}
 		return list;

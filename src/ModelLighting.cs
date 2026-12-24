@@ -14,10 +14,13 @@ sealed class ModelLighting
 	const float Cell = 512;
 	// what the engine leaves out as too faint to matter (lightmap units)
 	const float Floor = 0.002f;
+	// how far a light without a set distance reaches a model (the engine's ComputeLightRadius): to where it would be this
+	// faint, or this far when it doesn't fade with distance at all
+	const float Faintest = 0.03f, NoFalloffRadius = 2000;
 
 	public int LightCount => local.Count + suns.Count;
 
-	public ModelLighting( BspWorld world, BspWorld.WorldLight[] lights )
+	public ModelLighting( BspWorld world, BspWorld.WorldLight[] lights, bool hdr )
 	{
 		this.world = world;
 		foreach ( var l in lights )
@@ -36,10 +39,10 @@ sealed class ModelLighting
 					var r = l.Radius;
 					if ( r <= 0 )
 					{
-						// where 1 / (c + l d + q d^2) brings it under the floor
-						var target = maxI / Floor - l.Constant;
+						// where 1 / (c + l d + q d^2) brings it under the least; designers halve lights for HDR, so that is halved too
+						var target = l.Intensity.Length() / (hdr ? Faintest / 2 : Faintest) - l.Constant;
 						r = l.Quadratic > 1e-9f ? (-l.Linear + MathF.Sqrt( l.Linear * l.Linear + 4 * l.Quadratic * MathF.Max( 0, target ) )) / (2 * l.Quadratic)
-							: l.Linear > 1e-9f ? target / l.Linear : 16384;
+							: l.Linear > 1e-9f ? target / l.Linear : NoFalloffRadius;
 					}
 					local.Add( (l, Math.Clamp( r, 16, 16384 )) );
 					break;
@@ -78,6 +81,8 @@ sealed class ModelLighting
 
 	// how many lights the engine draws a model with one by one; the rest go into its ambient cube
 	const int MaxModelLights = 4;
+	// twice what makes a white surface white
+	const float Brightest = 2;
 
 	/// <summary>Adds the lights of a model whose lighting origin is `origin`. The engine picks a model's lights, and tests
 	/// that they aren't blocked, at that one point, but the strongest ones then light each vertex from where the vertex is:
@@ -89,22 +94,43 @@ sealed class ModelLighting
 		{
 			var (l, dir, color) = lights[i];
 			if ( i >= MaxModelLights || l.Type == 3 || vertices.Count == 0 ) { Add( cube, 0, dir, color ); continue; }
-			for ( var f = 0; f < 6; f++ )
+			// a vertex right at the lamp is far past white on screen; it mustn't make the whole model glow
+			var most = Brightest / MathF.Max( l.Intensity.X, MathF.Max( l.Intensity.Y, l.Intensity.Z ) );
+			var fit = FitCube( vertices, p =>
 			{
-				// each face of the cube is what the vertices facing that way get
-				float sum = 0, weight = 0;
-				foreach ( var (p, n) in vertices )
-				{
-					var facing = Vector3.Dot( n, Faces[f] );
-					if ( facing <= 0 ) continue;
-					var w = facing * facing;
-					weight += w;
-					var (ratio, to) = Falloff( l, p );
-					sum += w * ratio * MathF.Max( 0, Vector3.Dot( Faces[f], to ) );
-				}
-				if ( weight > 0 ) cube[f] += l.Intensity * (sum / weight);
+				var (ratio, to) = Falloff( l, p.P );
+				return MathF.Min( most, ratio * MathF.Max( 0, Vector3.Dot( p.N, to ) ) );
+			} );
+			for ( var f = 0; f < 6; f++ ) cube[f] += l.Intensity * fit[f];
+		}
+	}
+
+	/// <summary>The ambient cube closest to what each vertex gets (least squares, no face below zero).</summary>
+	static float[] FitCube( IReadOnlyList<(Vector3 P, Vector3 N)> vertices, Func<(Vector3 P, Vector3 N), float> light )
+	{
+		var ata = new float[6, 6]; var atb = new float[6];
+		foreach ( var v in vertices )
+		{
+			var got = light( v );
+			// an ambient cube lights a normal by its three nearest faces, each by the square of its share
+			int fx = v.N.X >= 0 ? 0 : 3, fy = v.N.Y >= 0 ? 1 : 4, fz = v.N.Z >= 0 ? 2 : 5;
+			Span<(int F, float W)> parts = [(fx, v.N.X * v.N.X), (fy, v.N.Y * v.N.Y), (fz, v.N.Z * v.N.Z)];
+			foreach ( var (f, w) in parts )
+			{
+				atb[f] += w * got;
+				foreach ( var (g, u) in parts ) ata[f, g] += w * u;
 			}
 		}
+		var fit = new float[6];
+		for ( var round = 0; round < 60; round++ )
+			for ( var f = 0; f < 6; f++ )
+			{
+				if ( ata[f, f] < 1e-4f ) continue;
+				var rest = atb[f];
+				for ( var g = 0; g < 6; g++ ) if ( g != f ) rest -= ata[f, g] * fit[g];
+				fit[f] = MathF.Max( 0, rest / ata[f, f] );
+			}
+		return fit;
 	}
 
 	/// <summary>How much of a light reaches a point by distance and cone, and the direction to it.</summary>

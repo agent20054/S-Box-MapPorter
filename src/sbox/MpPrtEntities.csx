@@ -22,6 +22,9 @@ public sealed class MpPrtWorld : Component
 	readonly List<MpPrtLadder> ladders = new List<MpPrtLadder>();
 	/// <summary>The players, read once a step.</summary>
 	public readonly List<PlayerController> Players = new List<PlayerController>();
+	/// <summary>Where each of them was a step ago.</summary>
+	public readonly List<Vector3> Before = new List<Vector3>();
+	readonly Dictionary<PlayerController, Vector3> last = new Dictionary<PlayerController, Vector3>();
 
 	public static MpPrtWorld Of( Scene scene )
 	{
@@ -102,10 +105,16 @@ public sealed class MpPrtWorld : Component
 	protected override void OnFixedUpdate()
 	{
 		Players.Clear();
+		Before.Clear();
 		bool climbing = false;
 		foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() )
 		{
 			Players.Add( p );
+			Vector3 was = p.WorldPosition;
+			last.TryGetValue( p, out was );
+			// new here, or put somewhere else: not a way they went
+			if ( !last.ContainsKey( p ) || was.Distance( p.WorldPosition ) > 1024 ) was = p.WorldPosition;
+			Before.Add( was );
 			if ( p.IsClimbing ) climbing = true;
 		}
 		if ( climbing ) for ( int l = 0; l < ladders.Count; l++ ) ladders[l].Step( Players );
@@ -119,6 +128,9 @@ public sealed class MpPrtWorld : Component
 			e.Awake = false;
 			awake.Remove( e );
 		}
+		// (after the triggers, so that a teleport isn't taken for a way they went)
+		last.Clear();
+		for ( int i = 0; i < Players.Count; i++ ) if ( Players[i].IsValid ) last[Players[i]] = Players[i].WorldPosition;
 	}
 }
 
@@ -941,7 +953,18 @@ public class MpPrtTrigger : MpPrtEntity
 			PlayerController p = players[n];
 			if ( !p.IsValid ) continue;
 			Vector3 v = p.WorldPosition;
-			if ( v.x >= min.x && v.y >= min.y && v.z >= min.z && v.x <= max.x && v.y <= max.y && v.z <= max.z && TouchesShape( v ) ) now.Add( p.GameObject );
+			// Source tests the whole way since the last step: nobody is too fast for a thin trigger
+			Vector3 way = World.Before[n] - v;
+			if ( Math.Max( v.x, v.x + way.x ) < min.x || Math.Max( v.y, v.y + way.y ) < min.y || Math.Max( v.z, v.z + way.z ) < min.z ) continue;
+			if ( Math.Min( v.x, v.x + way.x ) > max.x || Math.Min( v.y, v.y + way.y ) > max.y || Math.Min( v.z, v.z + way.z ) > max.z ) continue;
+			int steps = (int)(way.Length / 16) + 1;
+			for ( int s = 0; s <= steps; s++ )
+			{
+				Vector3 at = v + way * ((float)s / steps);
+				if ( at.x < min.x || at.y < min.y || at.z < min.z || at.x > max.x || at.y > max.y || at.z > max.z || !TouchesShape( at ) ) continue;
+				now.Add( p.GameObject );
+				break;
+			}
 		}
 		if ( now.Count == 0 && inside.Count == 0 ) return;
 		for ( int i = 0; i < now.Count; i++ )

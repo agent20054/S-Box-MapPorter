@@ -260,3 +260,12 @@ The map maker's own GMod screenshots were compared with s&box ones from the same
   has the cube that fits its own vertex colours. Collision stays on the whole model.
 - **Rain**: `func_precipitation` type 0 becomes `MpPrtRain`, a port of the engine's client effect (around the camera only).
 - **`$detailblendmode 5`** adds the detail texture unlit, as self-illumination. **`$nofog`** turns fog off for the material.
+
+## v135 (2026-12-24): rain under clip brushes, and fast players in triggers
+
+- **Clip brushes and sky brushes carry a tag** (`clip_brush`, `sky_brush`). Rain fell only beside a deck because a player clip
+  above it counted as a roof. The engine traces rain with MASK_SOLID_BRUSHONLY, which ignores clips, and starts it at the sky
+  when the sky is lower than 512 units above the player.
+- **Rain straightens as it falls.** The engine takes 5 units a second off a drop's sideways drift each frame. Without that the
+  streaks crossed at all angles.
+- **Triggers test the whole way since the last step**, as Source does. A player flying fast could pass a thin one between steps.

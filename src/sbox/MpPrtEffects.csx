@@ -139,6 +139,8 @@ public class MpPrtRain : Component
 	const float Across = 1500;
 	const float Speed = 600;
 	const float Drift = 130;
+	// how fast the drift ends: the engine takes 5 units a second off it each frame (at 100 frames a second)
+	const float Calm = 500;
 
 	ParticleEffect effect;
 	float[] water;
@@ -163,6 +165,10 @@ public class MpPrtRain : Component
 		{
 			// HitPos is where it lands, set when it starts
 			if ( p.Position.z <= p.HitPos.z ) { p.Kill(); continue; }
+			// the air stops its drift, so that it falls ever straighter
+			Vector3 v = p.Velocity;
+			float slow = Calm * Time.Delta;
+			p.Velocity = new Vector3( Slowed( v.x, slow ), Slowed( v.y, slow ), v.z );
 			float width = 0.5f;
 			float alpha = 0.4f;
 			float pixels = width * half / Math.Max( 1, p.Position.Distance( eye ) );
@@ -174,6 +180,13 @@ public class MpPrtRain : Component
 			p.Size = new Vector3( width, width, width );
 			p.Alpha = MathF.Pow( alpha, 0.8f );
 		}
+	}
+
+	static float Slowed( float v, float by )
+	{
+		if ( v > by ) return v - by;
+		if ( v < -by ) return v + by;
+		return 0;
 	}
 
 	void Emit( Vector3 eye )
@@ -193,12 +206,19 @@ public class MpPrtRain : Component
 		for ( int i = 0; i < count && !effect.IsFull; i++ )
 		{
 			Vector3 from = new Vector3( Game.Random.Float( x0, x1 ), Game.Random.Float( y0, y1 ), top );
-			// under a roof: no rain here
-			SceneTraceResult up = Scene.Trace.Ray( from.WithZ( feet + 36 ), from ).WithoutTags( "player" ).Run();
-			if ( up.Hit || up.StartedSolid ) continue;
+			// under a roof: no rain here. Under a sky lower than that, it starts at the sky. Clip brushes only stop players.
+			SceneTraceResult up = Scene.Trace.Ray( from.WithZ( feet + 36 ), from ).WithoutTags( "player", "clip_brush" ).Run();
+			if ( up.StartedSolid ) continue;
+			if ( up.Hit )
+			{
+				if ( up.GameObject == null || !up.GameObject.Tags.Has( "sky_brush" ) ) continue;
+				from = up.HitPosition - Vector3.Up;
+			}
 			Vector3 velocity = new Vector3( Game.Random.Float( -Drift, Drift ), Game.Random.Float( -Drift, Drift ), -Speed );
-			Vector3 to = from + velocity * life;
-			SceneTraceResult down = Scene.Trace.Ray( from, to ).WithoutTags( "player" ).Run();
+			// where it lands: it soon falls straight, as far to the side as its drift took it
+			Vector3 over = from + new Vector3( velocity.x * Math.Abs( velocity.x ), velocity.y * Math.Abs( velocity.y ), 0 ) / (2 * Calm);
+			Vector3 to = over - Vector3.Up * (Speed * life);
+			SceneTraceResult down = Scene.Trace.Ray( over, to ).WithoutTags( "player", "clip_brush" ).Run();
 			Vector3 end = down.Hit ? down.HitPosition : to;
 			Particle p = effect.Emit( from );
 			if ( p == null ) return;

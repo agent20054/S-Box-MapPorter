@@ -279,6 +279,10 @@ static class Baker
 				} );
 			var go = BrushObject( $"brush_{bi}", polys, mats, false, collisionOnly: true, castShadows: opaque && lightmapMeshes is null );
 			if ( go is null ) continue;
+			// what stops players but not rain: clip brushes, and the sky that rain falls from
+			const int Clip = BspWorld.CONTENTS_PLAYERCLIP | BspWorld.CONTENTS_MONSTERCLIP;
+			if ( (b.Contents & Clip) != 0 && (b.Contents & (BspWorld.CONTENTS_SOLID | BspWorld.CONTENTS_WINDOW | BspWorld.CONTENTS_GRATE)) == 0 ) go["Tags"] = "clip_brush";
+			else if ( Enumerable.Range( b.FirstSide, b.NumSides ).Any( s => world.BrushSides[s].TexInfo is >= 0 and var ti && ti < world.TexInfos.Length && (world.TexInfos[ti].Flags & (BspWorld.SURF_SKY | BspWorld.SURF_SKY2D)) != 0 ) ) go["Tags"] = "sky_brush";
 			AddChild( worldGo, go );
 			brushCount++;
 		}

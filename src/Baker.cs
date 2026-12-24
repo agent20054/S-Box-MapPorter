@@ -1491,7 +1491,7 @@ static class Baker
 					var half = Vector3.Max( ext / 2 + new Vector3( 48 ), new Vector3( 64 ) );
 					thr.Add( (c - half, c + half) );
 				}
-				var blocks = AmbientProbes.Write( leafAmb, direct, playMin, playMax, ambPath, w, thresholds: thr );
+				var blocks = AmbientProbes.Write( leafAmb, direct, world, playMin, playMax, ambPath, w, thresholds: thr );
 				var ambStamp = blocks is null ? "" : Convert.ToHexString( System.IO.Hashing.XxHash64.Hash( File.ReadAllBytes( ambPath ) ) );
 				var bi = 0;
 				foreach ( var b in blocks ?? [] )
@@ -1500,7 +1500,7 @@ static class Baker
 					// placed at its middle: where two overlap, s&box takes the one whose own position is nearest
 					var bc = (b.Mins + b.Maxs) / 2;
 					var bGo = GameObject( $"ambient_{bi++}", bc, Quaternion.Identity );
-					AddComponent( bGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( b.Mins - bc ), ["Maxs"] = V3( b.Maxs - bc ) }), ("Priority", b.N < 16 ? 5 : 1) ) );
+					AddComponent( bGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( b.Mins - bc ), ["Maxs"] = V3( b.Maxs - bc ) }), ("Priority", b.Priority) ) );
 					AddComponent( bGo, Component( "MpPrtAmbientProbes", ("DataPath", ambRel), ("Stamp", ambStamp), ("Cells", b.N), ("Offset", b.Offset) ) );
 					AddChild( probesGo, bGo );
 				}

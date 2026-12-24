@@ -233,3 +233,16 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
   before. A woken entity can start one physics step later.
 - Areaportal visibility is worked out ten times a second instead of every frame, asks each portal once, and also finds the map's
   entities when a gamemode loads the map under another object.
+
+## v133 (2026-12-24): hands and weapons that went dark in spots
+Moving things (players, weapons, NPCs, carried props) take their light from the ambient probe volume their centre is in. Two faults:
+1. **Holes.** A 5120 unit block of probes was only written if one of 64 test points in it was in open space. Blocks that hold a few
+   rooms could miss all 64, so nothing there had a volume. s&box then takes any volume that touches the object's box, which is the
+   1 unit volume of whatever prop is next to the player, or the reflection probes. The light changed with every step.
+2. **Coarse.** The spacing was the same for the whole map, 320 to 384 units on large maps. A room can fit between two probes, and
+   got a blend of the rooms, shafts and voids around it.
+The grid is now an octree of 8x8x8 blocks. It starts at 1024 units and covers everything. The light is worked out as the engine
+does it at up to 60,000 spots on the floors (at 36 and 60 units up), and the block that is furthest off there is split in eight, again and
+again, down to 32 units or until the budget (1,000,000 probes) is used. Only probes near those spots are traced; the others keep the
+coarser block's light. Finer blocks have a higher priority. The log says how many spots are still under half as bright as in GMod.
+rp_republic_base: 0.1% of spots, and an average difference of 1.5 of 255. A room threshold keeps its own volume only where that is finer.

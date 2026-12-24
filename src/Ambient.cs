@@ -8,11 +8,31 @@ namespace MapPorter;
 /// s&box's light probe volume layout, so moving and static props get the same light they get in GMod.</summary>
 static class AmbientProbes
 {
-	public sealed record Block( Vector3 Mins, Vector3 Maxs, int N, int Offset );
+	public sealed record Block( Vector3 Mins, Vector3 Maxs, int N, int Offset, int Priority );
 
-	/// <summary>Writes the probe file (RGBE, base64) and returns one probe block per region of open space: s&box face order
-	/// +X +Y +Z -X -Y -Z stacked along z, x fastest. Values are multiplied by scale.</summary>
-	public static List<Block>? Write( LeafAmbient leafAmbient, ModelLighting? direct, Vector3 mins, Vector3 maxs, string path, Action<string> log, int budget = 800_000,
+	/// <summary>A cube of the map with a probe grid in it. Where that grid is too coarse, its eight halves replace it.</summary>
+	sealed class Node( Vector3 mins, float spacing, int level )
+	{
+		public readonly Vector3 Mins = mins;
+		public readonly float Spacing = spacing;
+		public readonly int Level = level;
+		public readonly Vector3[] Cube = new Vector3[Cells * 6];
+		public int Open;
+		/// <summary>The spots people stand at in this cube, and how far off the light is there, added up.</summary>
+		public List<int> Spots = [];
+		public float Error;
+	}
+
+	const int N = 8, Cells = N * N * N;
+	// the finest grid: a probe every 32 units, half a player's height
+	const float Finest = 32;
+	// a room threshold's own volume: 8 probes across
+	const int TN = 8;
+
+	/// <summary>Writes the probe file (RGBE, base64) and returns the probe blocks: s&box face order +X +Y +Z -X -Y -Z stacked along
+	/// z, x fastest. The grid starts coarse everywhere and is halved, worst first, where the light at the spots people stand at
+	/// differs from what the engine would give there, until the budget (in probes) runs out.</summary>
+	public static List<Block>? Write( LeafAmbient leafAmbient, ModelLighting? direct, BspWorld world, Vector3 mins, Vector3 maxs, string path, Action<string> log, int budget = 1_000_000,
 		List<(Vector3 Mins, Vector3 Maxs)>? thresholds = null )
 	{
 		bool Sample( Vector3 p, Vector3[] cube, int at )
@@ -21,105 +41,241 @@ static class AmbientProbes
 			if ( cube.Length > 0 ) direct?.AddDirect( p, cube, at );
 			return true;
 		}
-		var hdr = leafAmbient.Hdr;
 
-		// blocks of N^3 probes; only blocks that hold open space get a volume. Finest spacing that fits the budget.
-		const int N = 16;
-		var size = maxs - mins;
-		float spacing = 0;
-		var open = new List<(int X, int Y, int Z)>();
-		foreach ( var sp in new[] { 64f, 96f, 128f, 160f, 192f, 256f, 320f, 384f, 512f } )
+		// what the engine gives a player at each spot
+		var spots = StandingSpots( world, mins, maxs );
+		var truth = new Vector3[spots.Count * 6];
+		var lit = new bool[spots.Count];
+		Parallel.For( 0, spots.Count, i => lit[i] = Sample( spots[i], truth, i * 6 ) );
+
+		Node? Make( Vector3 at, float spacing, IEnumerable<int> candidates, Node? parent )
 		{
-			spacing = sp;
-			var bs = sp * N;
-			int bx = (int)MathF.Ceiling( size.X / bs ), by = (int)MathF.Ceiling( size.Y / bs ), bz = (int)MathF.Ceiling( size.Z / bs );
-			open.Clear();
-			for ( var z = 0; z < bz; z++ )
-				for ( var y = 0; y < by; y++ )
-					for ( var x = 0; x < bx; x++ )
-					{
-						var bmin = mins + new Vector3( x, y, z ) * bs;
-						var any = false;
-						for ( var i = 0; i < 4 * 4 * 4 && !any; i++ )
-							any = Sample( bmin + new Vector3( i % 4 + 0.5f, i / 4 % 4 + 0.5f, i / 16 + 0.5f ) * (bs / 4), [], 0 );
-						if ( any ) open.Add( (x, y, z) );
-					}
-			if ( open.Count * N * N * N <= budget ) break;
+			var node = new Node( at, spacing, parent is null ? 0 : parent.Level + 1 );
+			var size = spacing * N;
+			foreach ( var i in candidates ) if ( Inside( spots[i], at, size ) ) node.Spots.Add( i );
+			// a finer grid only works out the probes around where people go; the rest keep the coarser grid's light
+			var wanted = new bool[Cells];
+			if ( parent is null ) Array.Fill( wanted, true );
+			foreach ( var i in parent is null ? [] : node.Spots )
+			{
+				var g = (spots[i] - at) / spacing;
+				for ( var z = Math.Max( 0, (int)g.Z - 1 ); z <= Math.Min( N - 1, (int)g.Z + 1 ); z++ )
+					for ( var y = Math.Max( 0, (int)g.Y - 1 ); y <= Math.Min( N - 1, (int)g.Y + 1 ); y++ )
+						for ( var x = Math.Max( 0, (int)g.X - 1 ); x <= Math.Min( N - 1, (int)g.X + 1 ); x++ ) wanted[(z * N + y) * N + x] = true;
+			}
+			Vector3 Probe( int c ) => at + new Vector3( c % N + 0.5f, c / N % N + 0.5f, c / (N * N) + 0.5f ) * spacing;
+			var filled = new bool[Cells];
+			// each probe traces to the lights around it: spread over the cores
+			Parallel.For( 0, Cells, c => { if ( wanted[c] ) filled[c] = Sample( Probe( c ), node.Cube, c * 6 ); } );
+			node.Open = filled.Count( f => f );
+			if ( node.Open > 0 ) Dilate( node.Cube, filled, N, parent is null ? N * 2 : 2 );
+			if ( parent is { Open: > 0 } )
+				for ( var c = 0; c < Cells; c++ )
+					for ( var f = 0; f < 6 && !filled[c]; f++ ) node.Cube[c * 6 + f] = At( parent.Cube, N, (Probe( c ) - parent.Mins) / (parent.Spacing * N), f );
+			foreach ( var i in node.Spots ) node.Error += Difference( node.Cube, N, (spots[i] - at) / size, truth, i * 6 );
+			// a cube without a probe in open space can still hold a small room: finer probes may land in it
+			if ( node.Open == 0 && node.Spots.Count == 0 ) return null;
+			return node;
+		}
+
+		// the coarse grid: cubes of 8192 units
+		var top = Finest * 32;
+		var nodes = new List<Node>();
+		var all = Enumerable.Range( 0, spots.Count ).Where( i => lit[i] ).ToList();
+		for ( var z = mins.Z; z < maxs.Z; z += top * N )
+			for ( var y = mins.Y; y < maxs.Y; y += top * N )
+				for ( var x = mins.X; x < maxs.X; x += top * N )
+					if ( Make( new Vector3( x, y, z ), top, all, null ) is { } n ) nodes.Add( n );
+		if ( nodes.Count == 0 ) { log( "  ambient light: no probe landed in open space, skipped" ); return null; }
+		var before = nodes.Sum( n => n.Error );
+		// cubes that were split stay underneath, for the few places none of their halves has a probe in
+		var kept = nodes.ToList();
+		var queue = new PriorityQueue<Node, float>();
+		foreach ( var n in nodes ) queue.Enqueue( n, -n.Error );
+		var used = nodes.Count * Cells;
+		while ( queue.Count > 0 && used < budget )
+		{
+			var n = queue.Dequeue();
+			// good enough: no visible difference on average
+			if ( n.Spacing <= Finest || n.Error <= 0.002f * n.Spots.Count ) continue;
+			var half = n.Spacing / 2;
+			var parts = 0;
+			for ( var k = 0; k < 8; k++ )
+			{
+				var at = n.Mins + new Vector3( k & 1, k >> 1 & 1, k >> 2 ) * (half * N);
+				// only where people go: elsewhere the coarser grid does
+				if ( !n.Spots.Any( i => Inside( spots[i], at, half * N ) ) || Make( at, half, n.Spots, n ) is not { } child ) continue;
+				kept.Add( child );
+				queue.Enqueue( child, -child.Error );
+				used += Cells;
+				parts++;
+			}
 		}
 
 		var blocks = new List<Block>();
-		var bsz = spacing * N;
-		var cells = N * N * N;
-		// room thresholds (doorways, airlocks, lift shafts): a fine volume each, so probes sit on both sides of the
-		// opening a few units apart instead of one coarse probe blending the two rooms
-		const int TN = 8;
-		var tcells = TN * TN * TN;
-		thresholds ??= [];
-		var bytes = new byte[open.Count * cells * 6 * 4 + thresholds.Count * tcells * 6 * 4];
-		var used = 0;
-		var cube = new Vector3[cells * 6];
-		var filled = new bool[cells];
-		var openCells = 0;
-		foreach ( var (bx, by, bz) in open )
+		// a threshold gets a volume of its own only when that puts the probes closer together than the grid there
+		thresholds = (thresholds ?? []).Where( t =>
 		{
-			var bmin = mins + new Vector3( bx, by, bz ) * bsz;
-			Array.Clear( filled );
-			// each probe traces to the lights around it: spread over the cores
-			Parallel.For( 0, cells, c =>
-			{
-				int x = c % N, y = c / N % N, z = c / (N * N);
-				if ( Sample( bmin + new Vector3( x + 0.5f, y + 0.5f, z + 0.5f ) * spacing, cube, c * 6 ) ) filled[c] = true;
-			} );
-			var any = 0;
-			for ( var c = 0; c < cells; c++ ) if ( filled[c] ) any++;
-			if ( any == 0 ) continue;
-			openCells += any;
-			Dilate( cube, filled, N );
-			var offset = used;
-			for ( var c = 0; c < cells; c++ )
-			{
-				int x = c % N, y = c / N % N, z = c / (N * N);
-				for ( var f = 0; f < 6; f++ )
-					EncodeRgbe( cube[c * 6 + f], bytes, offset + (((f * N + z) * N + y) * N + x) * 4 );
-			}
-			used += cells * 6 * 4;
-			blocks.Add( new Block( bmin, bmin + new Vector3( bsz ), N, offset ) );
-		}
+			var step = (t.Maxs - t.Mins) / TN;
+			var here = kept.Where( n => n.Open > 0 && Inside( (t.Mins + t.Maxs) / 2, n.Mins, n.Spacing * N ) ).MinBy( n => n.Spacing );
+			return here is null || MathF.Max( step.X, MathF.Max( step.Y, step.Z ) ) < here.Spacing;
+		} ).ToList();
+		var bytes = new List<byte>( (kept.Count * Cells + thresholds.Count * TN * TN * TN) * 24 );
+		foreach ( var n in kept ) if ( n.Open > 0 ) Add( n.Mins, n.Mins + new Vector3( n.Spacing * N ), N, n.Cube, 1 + n.Level );
 		var coarse = blocks.Count;
-		var tcube = new Vector3[tcells * 6];
-		var tfilled = new bool[tcells];
+		// room thresholds (doorways, airlocks): a fine volume each, so probes sit on both sides of the opening a few units apart
+		var tcube = new Vector3[TN * TN * TN * 6];
+		var tfilled = new bool[TN * TN * TN];
 		foreach ( var (tmin, tmax) in thresholds )
 		{
 			var step = (tmax - tmin) / TN;
 			Array.Clear( tfilled );
-			Parallel.For( 0, tcells, c =>
+			Parallel.For( 0, tfilled.Length, c =>
 			{
-				int x = c % TN, y = c / TN % TN, z = c / (TN * TN);
-				if ( Sample( tmin + new Vector3( x + 0.5f, y + 0.5f, z + 0.5f ) * step, tcube, c * 6 ) ) tfilled[c] = true;
+				if ( Sample( tmin + new Vector3( c % TN + 0.5f, c / TN % TN + 0.5f, c / (TN * TN) + 0.5f ) * step, tcube, c * 6 ) ) tfilled[c] = true;
 			} );
 			if ( !tfilled.Any( f => f ) ) continue;
-			Dilate( tcube, tfilled, TN );
-			var offset = used;
-			for ( var c = 0; c < tcells; c++ )
-			{
-				int x = c % TN, y = c / TN % TN, z = c / (TN * TN);
-				for ( var f = 0; f < 6; f++ )
-					EncodeRgbe( tcube[c * 6 + f], bytes, offset + (((f * TN + z) * TN + y) * TN + x) * 4 );
-			}
-			used += tcells * 6 * 4;
-			blocks.Add( new Block( tmin, tmax, TN, offset ) );
+			Dilate( tcube, tfilled, TN, TN * 2 );
+			Add( tmin, tmax, TN, tcube, 9 );
 		}
-		if ( blocks.Count == 0 ) { log( "  ambient light: no probe landed in open space, skipped" ); return null; }
-		File.WriteAllText( path, Convert.ToBase64String( bytes, 0, used ) );
-		log( $"  GMod ambient light: {coarse} probe volumes, a probe every {spacing:0} units, {openCells:n0} in open space ({(hdr ? "HDR" : "LDR")}); {blocks.Count - coarse} fine volumes at room thresholds" );
+		File.WriteAllText( path, Convert.ToBase64String( bytes.ToArray() ) );
+
+		// how much of the walkable map the light is right in, before and after
+		var best = new Node?[spots.Count];
+		foreach ( var n in kept ) if ( n.Open > 0 ) foreach ( var i in n.Spots ) if ( best[i] is null || best[i]!.Level < n.Level ) best[i] = n;
+		int dark = 0; var after = 0f;
+		foreach ( var i in all )
+		{
+			if ( best[i] is not { } n ) { dark++; continue; }
+			after += Difference( n.Cube, N, (spots[i] - n.Mins) / (n.Spacing * N), truth, i * 6 );
+			if ( Dark( n.Cube, N, (spots[i] - n.Mins) / (n.Spacing * N), truth, i * 6 ) ) dark++;
+		}
+		log( $"  GMod ambient light ({(leafAmbient.Hdr ? "HDR" : "LDR")}): {coarse} probe volumes, a probe every {string.Join( ", ", kept.Where( n => n.Open > 0 ).GroupBy( n => n.Spacing ).OrderByDescending( g => g.Key ).Select( g => $"{g.Key:0} units x{g.Count()}" ) )}; {blocks.Count - coarse} fine volumes at room thresholds" );
+		if ( all.Count > 0 ) log( $"    checked at {all.Count:n0} spots people can stand at: {100f * dark / all.Count:0.0}% less than half as bright as in GMod, average difference {255 * after / all.Count:0.0} of 255 ({255 * before / all.Count:0.0} with the coarse grid)" );
 		return blocks;
+
+		void Add( Vector3 bmin, Vector3 bmax, int n, Vector3[] cube, int priority )
+		{
+			var offset = bytes.Count;
+			var block = new byte[n * n * n * 24];
+			for ( var c = 0; c < n * n * n; c++ )
+				for ( var f = 0; f < 6; f++ ) EncodeRgbe( cube[c * 6 + f], block, (f * n * n * n + c) * 4 );
+			bytes.AddRange( block );
+			blocks.Add( new Block( bmin, bmax, n, offset, priority ) );
+		}
 	}
 
+	static bool Inside( Vector3 p, Vector3 mins, float size ) =>
+		p.X >= mins.X && p.Y >= mins.Y && p.Z >= mins.Z && p.X < mins.X + size && p.Y < mins.Y + size && p.Z < mins.Z + size;
+
+	/// <summary>Where a player's body and eyes are, on a grid over the map's floors.</summary>
+	static List<Vector3> StandingSpots( BspWorld world, Vector3 mins, Vector3 maxs )
+	{
+		const int Most = 60_000;
+		const int NotFloor = BspWorld.SURF_SKY | BspWorld.SURF_SKY2D | BspWorld.SURF_NODRAW | BspWorld.SURF_TRIGGER | BspWorld.SURF_HINT | BspWorld.SURF_SKIP;
+		var floors = new List<List<Vector3>>();
+		var area = 0f;
+		if ( world.Models.Length == 0 ) return [];
+		void Floor( List<Vector3> pts )
+		{
+			var cross = Cross( pts );
+			if ( cross.Z <= 0.7f * cross.Length() ) return;
+			floors.Add( pts );
+			area += cross.Z / 2;
+		}
+		for ( var fi = world.Models[0].FirstFace; fi < world.Models[0].FirstFace + world.Models[0].NumFaces; fi++ )
+		{
+			var face = world.Faces[fi];
+			if ( face.NumEdges < 3 || face.DispInfo >= 0 || (face.TexInfo >= 0 && (world.TexInfos[face.TexInfo].Flags & NotFloor) != 0) ) continue;
+			Floor( world.FaceVertices( fi ) );
+		}
+		for ( var di = 0; di < world.DispInfos.Length; di++ )
+		{
+			if ( world.Planes[world.Faces[world.DispInfos[di].MapFace].Plane].Normal.Z <= 0 ) continue;
+			foreach ( var quad in BrushGeometry.Displacement( world, di ) )
+			{
+				if ( Cross( quad.Points ).Z < 0 ) quad.Points.Reverse();
+				Floor( quad.Points );
+			}
+		}
+		var step = MathF.Max( 32, MathF.Sqrt( area / Most ) );
+		var spots = new List<Vector3>();
+		foreach ( var pts in floors )
+		{
+			float x0 = pts.Min( p => p.X ), x1 = pts.Max( p => p.X ), y0 = pts.Min( p => p.Y ), y1 = pts.Max( p => p.Y );
+			var n = Cross( pts );
+			for ( var x = MathF.Ceiling( x0 / step ) * step; x < x1; x += step )
+				for ( var y = MathF.Ceiling( y0 / step ) * step; y < y1; y += step )
+				{
+					var inside = true;
+					for ( var i = 0; i < pts.Count && inside; i++ )
+					{
+						Vector3 a = pts[i], b = pts[(i + 1) % pts.Count];
+						inside = (b.X - a.X) * (y - a.Y) - (b.Y - a.Y) * (x - a.X) <= 0;
+					}
+					if ( !inside ) continue;
+					var z = pts[0].Z - (n.X * (x - pts[0].X) + n.Y * (y - pts[0].Y)) / n.Z;
+					foreach ( var up in new[] { 36f, 60f } )
+					{
+						var p = new Vector3( x, y, z + up );
+						if ( p.X >= mins.X && p.Y >= mins.Y && p.Z >= mins.Z && p.X < maxs.X && p.Y < maxs.Y && p.Z < maxs.Z ) spots.Add( p );
+					}
+				}
+		}
+		return spots;
+	}
+
+	/// <summary>A polygon's normal times twice its area; Source's corners go clockwise seen from outside.</summary>
+	static Vector3 Cross( List<Vector3> pts )
+	{
+		var sum = Vector3.Zero;
+		for ( var i = 2; i < pts.Count; i++ ) sum += Vector3.Cross( pts[i] - pts[0], pts[i - 1] - pts[0] );
+		return sum;
+	}
+
+	/// <summary>The light a probe grid gives at a point (0..1 across it), as the graphics card blends it.</summary>
+	static Vector3 At( Vector3[] cube, int n, Vector3 p, int face )
+	{
+		var g = Vector3.Clamp( p * n - new Vector3( 0.5f ), Vector3.Zero, new Vector3( n - 1 ) );
+		int x = Math.Min( (int)g.X, n - 2 ), y = Math.Min( (int)g.Y, n - 2 ), z = Math.Min( (int)g.Z, n - 2 );
+		var f = g - new Vector3( x, y, z );
+		var sum = Vector3.Zero;
+		for ( var k = 0; k < 8; k++ )
+		{
+			int dx = k & 1, dy = k >> 1 & 1, dz = k >> 2;
+			var w = (dx == 1 ? f.X : 1 - f.X) * (dy == 1 ? f.Y : 1 - f.Y) * (dz == 1 ? f.Z : 1 - f.Z);
+			sum += cube[(((z + dz) * n + y + dy) * n + x + dx) * 6 + face] * w;
+		}
+		return sum;
+	}
+
+	/// <summary>How different a grid's light at a point looks from the right one, 0 to 1, in display brightness.</summary>
+	static float Difference( Vector3[] cube, int n, Vector3 p, Vector3[] truth, int at )
+	{
+		var sum = 0f;
+		for ( var f = 0; f < 6; f++ )
+		{
+			var d = Vector3.Abs( Display( At( cube, n, p, f ) ) - Display( truth[at + f] ) );
+			sum += d.X + d.Y + d.Z;
+		}
+		return sum / 18;
+	}
+
+	static bool Dark( Vector3[] cube, int n, Vector3 p, Vector3[] truth, int at )
+	{
+		float a = 0, b = 0;
+		for ( var f = 0; f < 6; f++ ) { a += Vector3.Dot( At( cube, n, p, f ), Vector3.One ); b += Vector3.Dot( truth[at + f], Vector3.One ); }
+		return a < b / 2;
+	}
+
+	static Vector3 Display( Vector3 c ) => new( Gamma( c.X ), Gamma( c.Y ), Gamma( c.Z ) );
+	static float Gamma( float v ) => MathF.Pow( Math.Clamp( v, 0, 1 ), 1 / 2.2f );
+
 	/// <summary>Cells inside walls take their open neighbours' light, so bilinear sampling next to a wall doesn't fade to black.</summary>
-	static void Dilate( Vector3[] cube, bool[] filled, int n )
+	static void Dilate( Vector3[] cube, bool[] filled, int n, int passes )
 	{
 		var acc = new Vector3[6];
-		for ( var pass = 0; pass < n * 2; pass++ )
+		for ( var pass = 0; pass < passes; pass++ )
 		{
 			var add = new List<(int C, Vector3[] V)>();
 			for ( var c = 0; c < filled.Length; c++ )

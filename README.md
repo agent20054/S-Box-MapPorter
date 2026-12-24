@@ -6,6 +6,7 @@ converted map don't need Garry's Mod.
 
 MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunch or Valve.
 
+- [Download](#download)
 - [What you need](#what-you-need)
 - [Why you convert twice](#why-you-convert-twice)
 - [Command line](#command-line)
@@ -15,6 +16,13 @@ MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunc
 - [What gets converted](#what-gets-converted)
 - [Troubleshooting](#troubleshooting)
 - [Build it yourself](#build-it-yourself)
+
+## Download
+
+**[Download MapPorter.exe](https://github.com/agent20054/S-Box-MapPorter/releases/latest/download/MapPorter.exe)** (64-bit
+Windows). There is nothing to install: drag a map's `.bsp` onto it to start. Windows may warn you about an unknown publisher,
+because the exe isn't signed. Older versions and release notes are on the
+[releases page](https://github.com/agent20054/S-Box-MapPorter/releases).
 
 ## What you need
 

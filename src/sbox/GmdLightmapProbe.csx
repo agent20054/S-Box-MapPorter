@@ -4,7 +4,7 @@ using System.Text;
 /// <summary>Written by MapPorter. When the map is opened in the editor, this writes where s&box placed every lightmapped
 /// mesh's corners in the lightmap, so MapPorter can lay GMod's lighting out exactly there on the next bake.
 /// It only reads the scene and writes one text file to s&box's data folder.</summary>
-public sealed class MapLightmapProbe : Component, Component.ExecuteInEditor
+public sealed class GmdLightmapProbe : Component, Component.ExecuteInEditor
 {
 	[Property] public string MapName { get; set; } = "map";
 
@@ -19,7 +19,8 @@ public sealed class MapLightmapProbe : Component, Component.ExecuteInEditor
 
 	protected override void OnUpdate()
 	{
-		if ( done ) return;
+		// a running game may have hidden some of the meshes already
+		if ( done || !Scene.IsEditor ) return;
 		frames++;
 		if ( frames < 30 ) return;
 		var sb = new StringBuilder();

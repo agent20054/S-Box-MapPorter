@@ -257,7 +257,7 @@ static class LightmapWriter
 {
 	public const int MaxSize = 4096;
 
-	/// <summary>The lightmap coordinates s&box itself gave each mesh's corners, as the MapLightmapProbe component in the
+	/// <summary>The lightmap coordinates s&box itself gave each mesh's corners, as the GmdLightmapProbe component in the
 	/// scene writes them when the map is opened in the editor: by each mesh's LightmapOffset, every triangle's corners.</summary>
 	static Dictionary<string, Dictionary<string, List<(Vector3 P, Vector2 Uv)[]>>> ReadEngineUvs( string path )
 	{

@@ -4,12 +4,12 @@ using System.Collections.Generic;
 /// <summary>Written by MapPorter for maps with NPC nodes. s&box's navigation mesh is made with the map as it starts, so this
 /// remakes the part around a door, lift or train once it has moved and stopped, while there are NPCs to use it. NPCs open the
 /// doors GMod's NPCs can open (prop_door_rotating, tagged "nonav" so that paths lead through them).</summary>
-public class MapNavigation : Component
+public class GmdNavigation : Component
 {
 	class Mover
 	{
 		public GameObject Go;
-		public MapDoorRotating Door;
+		public GmdDoorRotating Door;
 		public Transform Built;
 		public BBox BuiltBounds;
 		public Transform Last;
@@ -22,12 +22,12 @@ public class MapNavigation : Component
 	{
 		Mover m = new Mover();
 		m.Go = c.GameObject;
-		if ( m.Go.Tags.Has( "nonav" ) ) m.Door = c as MapDoorRotating;
+		if ( m.Go.Tags.Has( "nonav" ) ) m.Door = c as GmdDoorRotating;
 		m.Built = m.Go.WorldTransform;
 		m.Last = m.Built;
 		m.BuiltBounds = m.Go.GetBounds();
 		// a door that starts open was closed when the mesh was made
-		MapMover slider = c as MapMover;
+		GmdMover slider = c as GmdMover;
 		if ( slider != null )
 		{
 			Vector3 jump = slider.StartJump;
@@ -45,9 +45,9 @@ public class MapNavigation : Component
 		if ( movers == null )
 		{
 			movers = new List<Mover>();
-			foreach ( MapMover c in Scene.GetAllComponents<MapMover>() ) Add( c );
-			foreach ( MapDoorRotating c in Scene.GetAllComponents<MapDoorRotating>() ) Add( c );
-			foreach ( MapTrain c in Scene.GetAllComponents<MapTrain>() ) Add( c );
+			foreach ( GmdMover c in Scene.GetAllComponents<GmdMover>() ) Add( c );
+			foreach ( GmdDoorRotating c in Scene.GetAllComponents<GmdDoorRotating>() ) Add( c );
+			foreach ( GmdTrain c in Scene.GetAllComponents<GmdTrain>() ) Add( c );
 			return;
 		}
 		List<NavMeshAgent> agents = new List<NavMeshAgent>();
@@ -77,7 +77,7 @@ public class MapNavigation : Component
 		return a.Position.Distance( b.Position ) < 0.5f && a.Rotation.Distance( b.Rotation ) < 0.5f;
 	}
 
-	void OpenFor( MapDoorRotating door, List<NavMeshAgent> agents )
+	void OpenFor( GmdDoorRotating door, List<NavMeshAgent> agents )
 	{
 		if ( door.Locked || door.Goal != 0 ) return;
 		Vector3 middle = door.GameObject.GetBounds().Center;

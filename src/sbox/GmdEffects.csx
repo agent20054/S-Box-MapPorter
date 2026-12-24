@@ -2,11 +2,11 @@ using System;
 using System.Collections.Generic;
 
 // Runtime behaviour for effects converted from Source maps by MapPorter: screen shakes, particles, falling snow, the sun's
-// glow and point_message texts. Kept apart from MapEntities.csx, in the same plain C#.
+// glow and point_message texts. Kept apart from GmdEntities.csx, in the same plain C#.
 
 /// <summary>env_shake: shakes the view of a player near it when told to (UTIL_ScreenShake: less with distance, and only
 /// for players on the ground unless it shakes in the air).</summary>
-public class MapShake : MapEntity
+public class GmdShake : GmdEntity
 {
 	[Property] public float Amplitude { get; set; } = 4;
 	[Property] public float Frequency { get; set; } = 40;
@@ -58,7 +58,7 @@ public class MapShake : MapEntity
 
 /// <summary>info_particle_system: Start and Stop its emitters. Like the engine, it doesn't run further from the camera than
 /// the system's own maximum draw distance.</summary>
-public class MapParticles : MapEntity
+public class GmdParticles : GmdEntity
 {
 	[Property] public bool StartOn { get; set; }
 	[Property] public float DrawDistance { get; set; }
@@ -66,6 +66,9 @@ public class MapParticles : MapEntity
 	bool started;
 	bool on;
 	bool running;
+
+	// it stops when the camera is far away, so it keeps looking
+	protected override bool Busy() { return on && DrawDistance > 0; }
 
 	protected override void Tick()
 	{
@@ -89,7 +92,7 @@ public class MapParticles : MapEntity
 
 /// <summary>func_precipitation, snowfall: Source tries to make 500 flakes a second around the player, in a cube 512 units
 /// across inside the snow (2048 from outside it), and keeps those that fall inside the volume.</summary>
-public class MapSnowfall : Component
+public class GmdSnowfall : Component
 {
 	[Property] public Vector3 Mins { get; set; }
 	[Property] public Vector3 Maxs { get; set; }
@@ -123,7 +126,7 @@ public class MapSnowfall : Component
 
 /// <summary>env_sun: a glow in the sky's direction, largest and faintest 40 degrees off the middle of the view, smallest and
 /// brightest when looked at (CGlowOverlay::CalcSpriteColorAndSize). Whatever is in front of the sky covers it.</summary>
-public class MapSun : MapEntity
+public class GmdSun : GmdEntity
 {
 	[Property] public Vector3 Direction { get; set; }
 	[Property] public float Size { get; set; } = 16;
@@ -162,7 +165,7 @@ public class MapSun : MapEntity
 }
 
 /// <summary>point_message: a text that shows while a player is within its radius.</summary>
-public class MapMessage : MapEntity
+public class GmdMessage : GmdEntity
 {
 	[Property] public string Message { get; set; } = "";
 	[Property] public float Radius { get; set; } = 128;
@@ -171,6 +174,8 @@ public class MapMessage : MapEntity
 	TextRenderer text;
 	bool started;
 	bool on;
+
+	protected override bool Busy() { return on; }
 
 	public override void HandleInput( string input, string param, GameObject activator )
 	{
@@ -203,7 +208,7 @@ public class MapMessage : MapEntity
 }
 
 /// <summary>env_wind: a wind with a random strength, and now and then a gust that also turns it (CEnvWindShared::WindThink).</summary>
-public class MapWind : MapEntity
+public class GmdWind : GmdEntity
 {
 	[Property] public float MinWind { get; set; } = 20;
 	[Property] public float MaxWind { get; set; } = 50;
@@ -259,13 +264,13 @@ public class MapWind : MapEntity
 
 /// <summary>A hanging rope that sways: Source's rope simulation, run while the camera is within 1000 units of it. The map's
 /// env_wind moves it, or small gusts of its own when there is none.</summary>
-public class MapRope : Component
+public class GmdRope : Component
 {
 	[Property] public float Slack { get; set; }
 	[Property] public bool Dangling { get; set; }
 
 	LineRenderer line;
-	MapWind wind;
+	GmdWind wind;
 	Vector3[] pos;
 	Vector3[] prev;
 	Vector3 first;
@@ -281,7 +286,7 @@ public class MapRope : Component
 	{
 		line = GameObject.GetComponent<LineRenderer>();
 		if ( line == null || line.VectorPoints == null || line.VectorPoints.Count < 4 ) { line = null; Enabled = false; return; }
-		foreach ( MapWind w in Scene.GetAllComponents<MapWind>() ) { wind = w; break; }
+		foreach ( GmdWind w in Scene.GetAllComponents<GmdWind>() ) { wind = w; break; }
 		// every third point is a node, the ones between only round the curve
 		int n = (line.VectorPoints.Count - 1) / 3 + 1;
 		pos = new Vector3[n];

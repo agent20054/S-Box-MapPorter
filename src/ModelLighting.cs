@@ -105,6 +105,37 @@ sealed class ModelLighting
 		}
 	}
 
+	// evenly spread directions, to turn one light's direction into an ambient cube
+	static readonly List<(Vector3 P, Vector3 N)> Around = Enumerable.Range( 0, 27 ).Where( k => k != 13 )
+		.Select( k => (Vector3.Zero, Vector3.Normalize( new Vector3( k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1 ) )) ).ToList();
+
+	/// <summary>The light of a big model whose lighting origin is `origin`, on n x n x n probes over a box around it: `leaf` and
+	/// the lights picked at the origin, but the strongest ones shine on each probe from where it is. The parts next to a lamp
+	/// are brighter than those further off, and the sides that face away from it stay dark. Faces go six by six per probe.</summary>
+	public Vector3[] ModelGrid( Vector3 origin, Vector3[] leaf, Vector3 mins, Vector3 maxs, int n )
+	{
+		var lights = LightsAt( origin ).OrderByDescending( x => x.Color.X * 0.299f + x.Color.Y * 0.587f + x.Color.Z * 0.114f ).ToList();
+		var all = (Vector3[])leaf.Clone();
+		var strong = new List<BspWorld.WorldLight>();
+		for ( var i = 0; i < lights.Count; i++ )
+			if ( i >= MaxModelLights || lights[i].L.Type == 3 ) Add( all, 0, lights[i].Dir, lights[i].Color ); else strong.Add( lights[i].L );
+		var grid = new Vector3[n * n * n * 6];
+		Parallel.For( 0, n * n * n, c =>
+		{
+			var p = mins + new Vector3( c % n + 0.5f, c / n % n + 0.5f, c / (n * n) + 0.5f ) / n * (maxs - mins);
+			for ( var f = 0; f < 6; f++ ) grid[c * 6 + f] = all[f];
+			foreach ( var l in strong )
+			{
+				var (ratio, dir) = Falloff( l, p );
+				if ( ratio <= 0 ) continue;
+				ratio = MathF.Min( ratio, Brightest / MathF.Max( l.Intensity.X, MathF.Max( l.Intensity.Y, l.Intensity.Z ) ) );
+				var fit = FitCube( Around, v => MathF.Max( 0, Vector3.Dot( v.N, dir ) ) );
+				for ( var f = 0; f < 6; f++ ) grid[c * 6 + f] += l.Intensity * (ratio * fit[f]);
+			}
+		} );
+		return grid;
+	}
+
 	/// <summary>The ambient cube closest to what each vertex gets (least squares, no face below zero).</summary>
 	static float[] FitCube( IReadOnlyList<(Vector3 P, Vector3 N)> vertices, Func<(Vector3 P, Vector3 N), float> light )
 	{

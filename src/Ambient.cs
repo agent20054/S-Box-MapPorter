@@ -10,6 +10,9 @@ static class AmbientProbes
 {
 	public sealed record Block( Vector3 Mins, Vector3 Maxs, int N, int Offset, int Priority );
 
+	/// <summary>The light of one or more big props, on a grid of its own.</summary>
+	public sealed record PropGrid( Vector3 Mins, Vector3 Maxs, int N, Vector3[] Cube, int Priority );
+
 	/// <summary>A cube of the map with a probe grid in it. Where that grid is too coarse, its eight halves replace it.</summary>
 	sealed class Node( Vector3 mins, float spacing, int level )
 	{
@@ -33,7 +36,7 @@ static class AmbientProbes
 	/// z, x fastest. The grid starts coarse everywhere and is halved, worst first, where the light at the spots people stand at
 	/// differs from what the engine would give there, until the budget (in probes) runs out.</summary>
 	public static List<Block>? Write( LeafAmbient leafAmbient, ModelLighting? direct, BspWorld world, Vector3 mins, Vector3 maxs, string path, Action<string> log, int budget = 1_000_000,
-		List<(Vector3 Mins, Vector3 Maxs)>? thresholds = null )
+		List<(Vector3 Mins, Vector3 Maxs)>? thresholds = null, List<PropGrid>? props = null )
 	{
 		bool Sample( Vector3 p, Vector3[] cube, int at )
 		{
@@ -138,6 +141,8 @@ static class AmbientProbes
 			Dilate( tcube, tfilled, TN, TN * 2 );
 			Add( tmin, tmax, TN, tcube, 9 );
 		}
+		var rooms = blocks.Count - coarse;
+		foreach ( var g in props ?? [] ) Add( g.Mins, g.Maxs, g.N, g.Cube, g.Priority );
 		File.WriteAllText( path, Convert.ToBase64String( bytes.ToArray() ) );
 
 		// how much of the walkable map the light is right in, before and after
@@ -150,7 +155,7 @@ static class AmbientProbes
 			after += Difference( n.Cube, N, (spots[i] - n.Mins) / (n.Spacing * N), truth, i * 6 );
 			if ( Dark( n.Cube, N, (spots[i] - n.Mins) / (n.Spacing * N), truth, i * 6 ) ) dark++;
 		}
-		log( $"  GMod ambient light ({(leafAmbient.Hdr ? "HDR" : "LDR")}): {coarse} probe volumes, a probe every {string.Join( ", ", kept.Where( n => n.Open > 0 ).GroupBy( n => n.Spacing ).OrderByDescending( g => g.Key ).Select( g => $"{g.Key:0} units x{g.Count()}" ) )}; {blocks.Count - coarse} fine volumes at room thresholds" );
+		log( $"  GMod ambient light ({(leafAmbient.Hdr ? "HDR" : "LDR")}): {coarse} probe volumes, a probe every {string.Join( ", ", kept.Where( n => n.Open > 0 ).GroupBy( n => n.Spacing ).OrderByDescending( g => g.Key ).Select( g => $"{g.Key:0} units x{g.Count()}" ) )}; {rooms} fine volumes at room thresholds" );
 		if ( all.Count > 0 ) log( $"    checked at {all.Count:n0} spots people can stand at: {100f * dark / all.Count:0.0}% less than half as bright as in GMod, average difference {255 * after / all.Count:0.0} of 255 ({255 * before / all.Count:0.0} with the coarse grid)" );
 		return blocks;
 
@@ -169,7 +174,7 @@ static class AmbientProbes
 		p.X >= mins.X && p.Y >= mins.Y && p.Z >= mins.Z && p.X < mins.X + size && p.Y < mins.Y + size && p.Z < mins.Z + size;
 
 	/// <summary>Where a player's body and eyes are, on a grid over the map's floors.</summary>
-	static List<Vector3> StandingSpots( BspWorld world, Vector3 mins, Vector3 maxs )
+	public static List<Vector3> StandingSpots( BspWorld world, Vector3 mins, Vector3 maxs )
 	{
 		const int Most = 60_000;
 		const int NotFloor = BspWorld.SURF_SKY | BspWorld.SURF_SKY2D | BspWorld.SURF_NODRAW | BspWorld.SURF_TRIGGER | BspWorld.SURF_HINT | BspWorld.SURF_SKIP;
@@ -259,6 +264,33 @@ static class AmbientProbes
 			sum += d.X + d.Y + d.Z;
 		}
 		return sum / 18;
+	}
+
+	/// <summary>How different two grids of n x n x n probes look on average, 0 to 1, in display brightness.</summary>
+	public static float Difference( Vector3[] a, Vector3[] b )
+	{
+		var sum = 0f;
+		for ( var i = 0; i < a.Length; i++ ) sum += Vector3.Dot( Vector3.Abs( Display( a[i] ) - Display( b[i] ) ), Vector3.One );
+		return sum / (a.Length * 3);
+	}
+
+	/// <summary>How different the light of a prop's grid looks from what the engine gives whatever else is at these points
+	/// (players, moving things): those inside the grid's box would be lit by it too.</summary>
+	public static float Difference( Vector3[] cube, int n, Vector3 mins, Vector3 maxs, IEnumerable<Vector3> points, LeafAmbient leaf, ModelLighting direct )
+	{
+		const int Most = 300;
+		var inside = points.Where( p => Vector3.Clamp( p, mins, maxs ) == p ).ToList();
+		var sum = 0f; var count = 0;
+		var truth = new Vector3[6];
+		for ( var i = 0; i < inside.Count; i += 1 + inside.Count / Most )
+		{
+			Array.Clear( truth );
+			if ( !leaf.Sample( inside[i], truth, 0 ) ) continue;
+			direct.AddDirect( inside[i], truth, 0 );
+			sum += Difference( cube, n, (inside[i] - mins) / (maxs - mins), truth, 0 );
+			count++;
+		}
+		return count == 0 ? 0 : sum / count;
 	}
 
 	static bool Dark( Vector3[] cube, int n, Vector3 p, Vector3[] truth, int at )

@@ -125,8 +125,9 @@ public class MpPrtSnowfall : Component
 }
 
 /// <summary>func_precipitation, rain (CClient_Precipitation in Source): drops start in a square 1500 units across, up to 512
-/// units above the player and never above the volume, unless something is over that spot. Each falls 600 units a second with a
-/// little drift, drawn as a streak a tenth of a second long, and ends at the first thing under it.</summary>
+/// units above the player and never above the volume, unless something is over that spot. Each falls 600 units a second, drawn
+/// as a streak a tenth of a second long, and ends at the first thing under it. Everything about a drop is settled when it
+/// starts, so that the engine alone moves the thousands there are.</summary>
 public class MpPrtRain : Component
 {
 	[Property] public Vector3 Mins { get; set; }
@@ -138,55 +139,27 @@ public class MpPrtRain : Component
 
 	const float Across = 1500;
 	const float Speed = 600;
-	const float Drift = 130;
-	// how fast the drift ends: the engine takes 5 units a second off it each frame (at 100 frames a second)
-	const float Calm = 500;
+	const float Width = 0.5f;
+	// how many spots are looked at anew each frame, and how long what was found there holds
+	const int Looks = 12;
+	const float Fresh = 10;
 
 	ParticleEffect effect;
 	float[] water;
 	float left;
+	// for each square of the volume: where rain starts (Dry: under a roof), where it lands, and when and from which height
+	// that was looked at
+	const float Dry = float.MaxValue;
+	float cell;
+	int across, along;
+	float[] starts, lands, looked, heights;
 
 	protected override void OnUpdate()
 	{
 		if ( Scene.IsEditor || Scene.Camera == null ) return;
 		if ( effect == null ) effect = GameObject.Components.Get<ParticleEffect>( FindMode.EverythingInSelfAndDescendants );
 		if ( effect == null ) return;
-		Vector3 eye = Scene.Camera.WorldPosition;
-		Fall( eye );
-		Emit( eye );
-	}
-
-	/// <summary>Ends the drops that have landed, and sizes the rest: never thinner than a pixel, but fainter instead.</summary>
-	void Fall( Vector3 eye )
-	{
-		float half = Screen.Width * 0.5f;
-		if ( half < 1 ) half = 1;
-		foreach ( Particle p in effect.Particles )
-		{
-			// HitPos is where it lands, set when it starts
-			if ( p.Position.z <= p.HitPos.z ) { p.Kill(); continue; }
-			// the air stops its drift, so that it falls ever straighter
-			Vector3 v = p.Velocity;
-			float slow = Calm * Time.Delta;
-			p.Velocity = new Vector3( Slowed( v.x, slow ), Slowed( v.y, slow ), v.z );
-			float width = 0.5f;
-			float alpha = 0.4f;
-			float pixels = width * half / Math.Max( 1, p.Position.Distance( eye ) );
-			if ( pixels < 1 )
-			{
-				alpha *= pixels;
-				width /= pixels;
-			}
-			p.Size = new Vector3( width, width, width );
-			p.Alpha = MathF.Pow( alpha, 0.8f );
-		}
-	}
-
-	static float Slowed( float v, float by )
-	{
-		if ( v > by ) return v - by;
-		if ( v < -by ) return v + by;
-		return 0;
+		Emit( Scene.Camera.WorldPosition );
 	}
 
 	void Emit( Vector3 eye )
@@ -198,35 +171,84 @@ public class MpPrtRain : Component
 		float x1 = Math.Min( Maxs.x, eye.x + Across * 0.5f );
 		float y1 = Math.Min( Maxs.y, eye.y + Across * 0.5f );
 		if ( x0 >= x1 || y0 >= y1 || top <= Mins.z ) { left = 0; return; }
+		if ( starts == null ) Prepare();
 
 		left += (x1 - x0) * (y1 - y0) * Math.Min( Density, 0.01f ) * Math.Min( Time.Delta, 0.075f );
 		int count = (int)left;
 		left -= count;
 		float life = (Maxs.z - Mins.z) / 425;
+		float half = Math.Max( 1, Screen.Width * 0.5f );
+		int looks = Looks;
 		for ( int i = 0; i < count && !effect.IsFull; i++ )
 		{
-			Vector3 from = new Vector3( Game.Random.Float( x0, x1 ), Game.Random.Float( y0, y1 ), top );
-			// under a roof: no rain here. Under a sky lower than that, it starts at the sky. Clip brushes only stop players.
-			SceneTraceResult up = Scene.Trace.Ray( from.WithZ( feet + 36 ), from ).WithoutTags( "player", "clip_brush" ).Run();
-			if ( up.StartedSolid ) continue;
-			if ( up.Hit )
+			float x = Game.Random.Float( x0, x1 );
+			float y = Game.Random.Float( y0, y1 );
+			int at = Math.Clamp( (int)((y - Mins.y) / cell), 0, along - 1 ) * across + Math.Clamp( (int)((x - Mins.x) / cell), 0, across - 1 );
+			if ( looks > 0 && (Time.Now - looked[at] > Fresh || Math.Abs( heights[at] - feet ) > 24) )
 			{
-				if ( up.GameObject == null || !up.GameObject.Tags.Has( "sky_brush" ) ) continue;
-				from = up.HitPosition - Vector3.Up;
+				looks--;
+				Look( at, x, y, feet, top );
 			}
-			Vector3 velocity = new Vector3( Game.Random.Float( -Drift, Drift ), Game.Random.Float( -Drift, Drift ), -Speed );
-			// where it lands: it soon falls straight, as far to the side as its drift took it
-			Vector3 over = from + new Vector3( velocity.x * Math.Abs( velocity.x ), velocity.y * Math.Abs( velocity.y ), 0 ) / (2 * Calm);
-			Vector3 to = over - Vector3.Up * (Speed * life);
-			SceneTraceResult down = Scene.Trace.Ray( over, to ).WithoutTags( "player", "clip_brush" ).Run();
-			Vector3 end = down.Hit ? down.HitPosition : to;
-			Particle p = effect.Emit( from );
+			if ( looked[at] < 0 || starts[at] == Dry ) continue;
+			float start = Math.Min( starts[at], top );
+			float fall = (start - lands[at]) / Speed;
+			if ( fall <= 0 ) continue;
+			Particle p = effect.Emit( new Vector3( x, y, start ) );
 			if ( p == null ) return;
-			p.Velocity = velocity;
-			p.HitPos = end.WithZ( Math.Max( end.z, WaterUnder( from, end ) ) );
-			p.Size = Vector3.Zero;
-			p.Alpha = 0;
+			p.Velocity = new Vector3( 0, 0, -Speed );
+			// as old as makes it end when it lands
+			p.Age = Math.Max( 0, life - fall );
+			// never thinner than a pixel, but fainter instead
+			float dx = x - eye.x;
+			float dy = y - eye.y;
+			float pixels = Width * half / MathF.Sqrt( dx * dx + dy * dy + 128 * 128 );
+			float width = Width;
+			float alpha = 0.4f;
+			if ( pixels < 1 )
+			{
+				alpha *= pixels;
+				width /= pixels;
+			}
+			// s&box takes half the width
+			p.Size = new Vector3( width * 0.5f, width * 0.5f, width * 0.5f );
+			p.Alpha = MathF.Pow( alpha, 0.8f );
 		}
+	}
+
+	void Prepare()
+	{
+		float x = Maxs.x - Mins.x;
+		float y = Maxs.y - Mins.y;
+		cell = Math.Max( 32, Math.Max( x, y ) / 256 );
+		across = (int)(x / cell) + 1;
+		along = (int)(y / cell) + 1;
+		starts = new float[across * along];
+		lands = new float[across * along];
+		looked = new float[across * along];
+		heights = new float[across * along];
+		for ( int i = 0; i < looked.Length; i++ ) looked[i] = -1000;
+	}
+
+	/// <summary>Whether rain falls at this spot, and from where to where.</summary>
+	void Look( int at, float x, float y, float feet, float top )
+	{
+		looked[at] = Time.Now;
+		heights[at] = feet;
+		starts[at] = Dry;
+		Vector3 start = new Vector3( x, y, top );
+		// under a roof: no rain here. Under a sky lower than that, it starts at the sky. Clip brushes only stop players.
+		SceneTraceResult up = Scene.Trace.Ray( start.WithZ( Math.Min( feet + 36, top - 1 ) ), start ).WithoutTags( "player", "clip_brush" ).Run();
+		if ( up.StartedSolid ) return;
+		if ( up.Hit )
+		{
+			if ( up.GameObject == null || !up.GameObject.Tags.Has( "sky_brush" ) ) return;
+			start = up.HitPosition - Vector3.Up;
+		}
+		Vector3 bottom = start.WithZ( Math.Min( Mins.z, start.z - 1 ) );
+		SceneTraceResult down = Scene.Trace.Ray( start, bottom ).WithoutTags( "player", "clip_brush" ).Run();
+		Vector3 end = down.Hit ? down.HitPosition : bottom;
+		starts[at] = start.z;
+		lands[at] = Math.Max( end.z, WaterUnder( start, end ) );
 	}
 
 	float WaterUnder( Vector3 from, Vector3 end )

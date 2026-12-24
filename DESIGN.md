@@ -269,3 +269,18 @@ The map maker's own GMod screenshots were compared with s&box ones from the same
 - **Rain straightens as it falls.** The engine takes 5 units a second off a drop's sideways drift each frame. Without that the
   streaks crossed at all angles.
 - **Triggers test the whole way since the last step**, as Source does. A player flying fast could pass a thin one between steps.
+
+## v136 (2026-12-24): cheap rain, stand-ins in front, light across big props
+
+- **Rain costs next to nothing per frame.** The script went through every drop each frame, and traced twice for each new one.
+  Now a drop gets its width, alpha and age when it starts (old enough to run out as it lands), and the engine moves it. Roofs and
+  landing spots are kept per 32 unit square for ten seconds, with at most 12 looked at per frame. The sideways drift of the first
+  quarter second, high above the player, is left out.
+- **Rain streaks were twice too long and wide.** s&box's velocity stretch draws `velocity * StretchTime * 2`, and a particle's
+  size is half its width.
+- **A fading window's stand-in is drawn a thousandth nearer to the eye** (`MpPrtFadeBrush.Nearer`). Mappers build a stand-in room
+  exactly on the walls of the real one, so the two flickered. Scaling about the eye changes only the depth, not the picture.
+- **Big props (192 units and up) that the engine lights get a probe grid over their box** (`BigPropGrids`). Source picks the
+  lamps at the lighting origin but lights each vertex from where it is. One cube for the whole model averaged the sides that face
+  the lamp with those that face away. Props in the middle of each other share a grid when their light is alike. A prop keeps
+  one cube when that looks the same, or when the grid would light the players inside its box wrong.

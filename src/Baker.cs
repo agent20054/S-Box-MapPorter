@@ -933,7 +933,7 @@ static class Baker
 					AddComponent( drops, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", (int)Math.Clamp( 1500f * 1500 * density * life * 1.2f, 100, 10000 )), ("Lifetime", life),
 						("StartVelocity", 0), ("ApplyColor", true), ("ApplyAlpha", false), ("Tint", "1,1,1,1"), ("ApplyShape", false), ("Collision", false) ) );
 					AddComponent( drops, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( drop.Png )), ("Scale", 1), ("Additive", false), ("Lighting", false),
-						("Shadows", false), ("Opaque", false), ("FogStrength", 1), ("VelocityStretch", true), ("StretchTime", 0.1f) ) );
+						("Shadows", false), ("Opaque", false), ("FogStrength", 1), ("VelocityStretch", true), ("StretchTime", 0.05f) ) ); // a tenth of a second long: s&box draws it twice this long
 					AddChild( rgo, drops );
 					AddChild( effectsGo, rgo );
 					particleCount++;
@@ -1427,6 +1427,7 @@ static class Baker
 			// light would replace the room's on the door in it, a lift shaft's on the lift.
 			var sameCentre = 0;
 			var propVols = new List<(string Name, Vector3 Centre, Vector3[] Cube)>();
+			var propGrids = new List<AmbientProbes.PropGrid>();
 			for ( var pi = 0; pi < propLight.Count; pi++ ) propVols.Add( ("prop_light", propCentres[pi], propLight[pi].Cube) );
 			if ( propLight.Count > 0 ) w( $"  GMod static prop lighting: {propLight.Count - pieceCount + piecedProps} of {staticProps} props" + (piecedProps > 0 ? $", {piecedProps} big ones in {pieceCount} pieces" : "") );
 			if ( bumpedProps > 0 ) w( $"  {bumpedProps} static props with normal maps are lit as models, as the engine does" );
@@ -1474,6 +1475,7 @@ static class Baker
 				// swing, slide or play an animation, physics props, riders) takes the probes where it is instead, so its light
 				// follows it and each side of a door gets its own room's
 				int still = 0, moving = 0;
+				var bigProps = new List<BigProp>();
 				foreach ( var (o, r, m, sc, lightAt, vmdl, movesAbout) in dynProps )
 				{
 					if ( models.Bounds( m ) is not { } b ) continue;
@@ -1495,12 +1497,29 @@ static class Baker
 					var cube = new Vector3[6];
 					var illum = lightAt ?? o + Vector3.Transform( b.Illum * sc, r );
 					if ( leafAmb is not null ? !leafAmb.Sample( illum, cube, 0 ) : direct is null && !NearStatic( illum, cube ) ) continue;
+					var leafOnly = (Vector3[])cube.Clone();
 					direct?.AddModelDirect( illum, shape is null ? [] : shape.Vertices.Select( v => (o + Vector3.Transform( v.P * sc, r ), Vector3.Transform( v.N, r )) ).ToList(), cube );
 					if ( lightAt is not null && Environment.GetEnvironmentVariable( "MP_LIGHTORIGIN" ) is not null )
 						w( $"    lightingorigin {m} at {o}: " + string.Join( " ", cube.Select( v => $"{v.X:0.###},{v.Y:0.###},{v.Z:0.###}" ) ) );
-					propVols.Add( ("dynamic_prop_light", o + Vector3.Transform( (shape?.Center ?? (b.Mins + b.Maxs) / 2) * sc, r ), cube) );
+					var centre = o + Vector3.Transform( (shape?.Center ?? (b.Mins + b.Maxs) / 2) * sc, r );
 					still++;
+					if ( shape is not null && direct is not null && leafAmb is not null )
+					{
+						var pmin = new Vector3( float.MaxValue ); var pmax = new Vector3( float.MinValue );
+						for ( var k = 0; k < 8; k++ )
+						{
+							var wc = o + Vector3.Transform( new Vector3( (k & 1) != 0 ? shape.Maxs.X : shape.Mins.X, (k & 2) != 0 ? shape.Maxs.Y : shape.Mins.Y, (k & 4) != 0 ? shape.Maxs.Z : shape.Mins.Z ) * sc, r );
+							pmin = Vector3.Min( pmin, wc ); pmax = Vector3.Max( pmax, wc );
+						}
+						if ( MathF.Max( pmax.X - pmin.X, MathF.Max( pmax.Y - pmin.Y, pmax.Z - pmin.Z ) ) >= BigProp.Least )
+						{
+							bigProps.Add( new BigProp( [(centre, cube)], pmin - new Vector3( 1 ), pmax + new Vector3( 1 ), illum, leafOnly ) );
+							continue;
+						}
+					}
+					propVols.Add( ("dynamic_prop_light", centre, cube) );
 				}
+				if ( bigProps.Count > 0 ) propGrids = BigPropGrids( bigProps, direct!, leafAmb!, AmbientProbes.StandingSpots( world, playMin, playMax ).Concat( moverCentres ).ToList(), propVols, w );
 
 				w( $"  GMod model lighting for {still} props (leaf ambient + {direct?.LightCount ?? 0} compiled lights), {moving} moving ones lit where they are" + (leafAmb is null && direct is null ? " (from nearby static props: the map has no leaf ambient for its lightmaps)" : "") );
 			}
@@ -1518,7 +1537,7 @@ static class Baker
 					if ( d[ax] > 0 ) vmax[ax] = MathF.Min( vmax[ax], d[ax] / 2 ); else vmin[ax] = MathF.Max( vmin[ax], d[ax] / 2 );
 				}
 				var vGo = GameObject( $"{vname}_{vi}", vc, Quaternion.Identity );
-				AddComponent( vGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( vmin ), ["Maxs"] = V3( vmax ) }), ("Priority", 10) ) );
+				AddComponent( vGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( vmin ), ["Maxs"] = V3( vmax ) }), ("Priority", PropPriority) ) );
 				AddComponent( vGo, Component( "MpPrtAmbientProbes", ("Cube", string.Join( ",", cube.SelectMany( c => new[] { c.X, c.Y, c.Z } ).Select( F ) )) ) );
 				AddChild( probesGo, vGo );
 			}
@@ -1539,7 +1558,7 @@ static class Baker
 					var half = Vector3.Max( ext / 2 + new Vector3( 48 ), new Vector3( 64 ) );
 					thr.Add( (c - half, c + half) );
 				}
-				var blocks = AmbientProbes.Write( leafAmb, direct, world, playMin, playMax, ambPath, w, thresholds: thr );
+				var blocks = AmbientProbes.Write( leafAmb, direct, world, playMin, playMax, ambPath, w, thresholds: thr, props: propGrids );
 				var ambStamp = blocks is null ? "" : Convert.ToHexString( System.IO.Hashing.XxHash64.Hash( File.ReadAllBytes( ambPath ) ) );
 				var bi = 0;
 				foreach ( var b in blocks ?? [] )
@@ -1809,6 +1828,64 @@ static class Baker
 				child["Components"] = new JsonArray( copy );
 				AddChild( go, child );
 			}
+	}
+
+	// a prop's own light goes before the light of the room, which has priorities up to 9; big props' grids are in between
+	const int PropPriority = 10000;
+
+	/// <summary>Big props that share a box and a light: where the middle of each is drawn with its light as one ambient cube,
+	/// their box, and the lighting origin and leaf ambient of the first.</summary>
+	sealed record BigProp( List<(Vector3 Centre, Vector3[] Cube)> Props, Vector3 Mins, Vector3 Maxs, Vector3 Origin, Vector3[] Leaf )
+	{
+		/// <summary>From this size on a prop's light differs enough from one end to the other.</summary>
+		public const float Least = 192;
+		public float Size => (Maxs.X - Mins.X) * (Maxs.Y - Mins.Y) * (Maxs.Z - Mins.Z);
+		public bool Holds( BigProp other ) => other.Props.Any( p => Vector3.Clamp( p.Centre, Mins, Maxs ) == p.Centre );
+	}
+
+	/// <summary>The engine lights each vertex of a model by the lamps from where that vertex is, but s&box lights a whole model
+	/// by one ambient cube unless it is in a probe grid. So a big prop gets a grid over its box. s&box gives an object the volume
+	/// with the highest priority around the object's middle, so props in the middle of each other share a grid if their light is
+	/// alike, and a grid that would light the players in it wrong isn't used: those props keep one cube each.</summary>
+	static List<AmbientProbes.PropGrid> BigPropGrids( List<BigProp> props, ModelLighting direct, LeafAmbient leaf, List<Vector3> others,
+		List<(string Name, Vector3 Centre, Vector3[] Cube)> single, Action<string> log )
+	{
+		const float Alike = 0.03f, Wrong = 0.05f, Same = 0.02f;
+		var count = props.Count;
+		for ( var i = 0; i < props.Count; i++ )
+			for ( var j = props.Count - 1; j > i; j-- )
+			{
+				BigProp a = props[i], b = props[j];
+				if ( !a.Holds( b ) || !b.Holds( a ) ) continue;
+				Vector3 lo = Vector3.Min( a.Mins, b.Mins ), hi = Vector3.Max( a.Maxs, b.Maxs );
+				if ( AmbientProbes.Difference( direct.ModelGrid( a.Origin, a.Leaf, lo, hi, 4 ), direct.ModelGrid( b.Origin, b.Leaf, lo, hi, 4 ) ) > Alike ) continue;
+				props[i] = a with { Props = [.. a.Props, .. b.Props], Mins = lo, Maxs = hi };
+				props.RemoveAt( j );
+				j = props.Count; // its box has grown: look at the others again
+			}
+		var grids = new List<AmbientProbes.PropGrid>();
+		var used = new List<BigProp>();
+		foreach ( var p in props.OrderBy( p => p.Size ) )
+		{
+			var size = p.Maxs - p.Mins;
+			var n = (int)Math.Clamp( MathF.Ceiling( MathF.Max( size.X, MathF.Max( size.Y, size.Z ) ) / 96 ), 4, 12 );
+			// a smaller prop's grid goes first where both are
+			if ( used.Count < PropPriority - 100 && !used.Any( u => u.Holds( p ) ) )
+			{
+				var grid = direct.ModelGrid( p.Origin, p.Leaf, p.Mins, p.Maxs, n );
+				// not worth it where one cube looks the same
+				var plain = Enumerable.Range( 0, grid.Length ).Select( i => p.Props[0].Cube[i % 6] ).ToArray();
+				if ( AmbientProbes.Difference( grid, plain ) > Same && AmbientProbes.Difference( grid, n, p.Mins, p.Maxs, others, leaf, direct ) <= Wrong )
+				{
+					used.Add( p );
+					grids.Add( new AmbientProbes.PropGrid( p.Mins, p.Maxs, n, grid, PropPriority - used.Count ) );
+					continue;
+				}
+			}
+			foreach ( var (centre, cube) in p.Props ) single.Add( ("dynamic_prop_light", centre, cube) );
+		}
+		log( $"  {used.Sum( u => u.Props.Count )} of {count} big props lit by {grids.Count} probe grids of their own ({grids.Sum( g => g.N * g.N * g.N ):n0} probes)" );
+		return grids;
 	}
 
 	static void TintMeshes( JsonObject go, string color )

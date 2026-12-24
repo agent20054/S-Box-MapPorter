@@ -1514,11 +1514,31 @@ public class MpPrtFadeBrush : Component
 	List<MeshComponent> drawn;
 	List<Color> tints;
 	bool hasBlend;
+	// its box, from where it stands
+	BBox box;
+	bool near;
+
+	/// <summary>A window's stand-in often lies exactly on the walls behind it, and which of the two shows would change from pixel
+	/// to pixel. So it is drawn a thousandth nearer to the eye and that much smaller, which looks the same but is always in front.</summary>
+	void Nearer( Vector3 eye, bool shown )
+	{
+		if ( !shown && !near ) return;
+		near = shown;
+		Vector3 at = GameObject.WorldPosition;
+		for ( int i = 0; i < drawn.Count; i++ )
+		{
+			GameObject go = drawn[i].GameObject;
+			if ( go == GameObject || drawn[i].Collision != MeshComponent.CollisionType.None ) continue;
+			go.WorldPosition = shown ? at + (eye - at) * 0.001f : at;
+			go.LocalScale = shown ? new Vector3( 0.999f, 0.999f, 0.999f ) : Vector3.One;
+		}
+	}
 
 	protected override void OnUpdate()
 	{
 		if ( drawn == null )
 		{
+			box = GameObject.GetBounds().Translate( -GameObject.WorldPosition );
 			drawn = new List<MeshComponent>();
 			tints = new List<Color>();
 			foreach ( MeshComponent m in GameObject.Components.GetAll<MeshComponent>( FindMode.EverythingInSelfAndDescendants ) )
@@ -1531,12 +1551,13 @@ public class MpPrtFadeBrush : Component
 		}
 		CameraComponent cam = Scene.Camera;
 		if ( cam == null ) return;
-		BBox b = GameObject.GetBounds();
+		BBox b = box.Translate( GameObject.WorldPosition );
 		Vector3 c = cam.WorldPosition;
 		Vector3 p = new Vector3( Math.Clamp( c.x, b.Mins.x, b.Maxs.x ), Math.Clamp( c.y, b.Mins.y, b.Maxs.y ), Math.Clamp( c.z, b.Mins.z, b.Maxs.z ) );
 		float d = c.Distance( p );
 		float a = FadeEnd > FadeStart ? TranslucencyLimit + (d - FadeStart) / (FadeEnd - FadeStart) * (1 - TranslucencyLimit) : (d >= FadeEnd ? 1 : TranslucencyLimit);
 		a = Math.Clamp( a, Math.Clamp( TranslucencyLimit, 0, 1 ), 1 );
+		Nearer( c, a > 0.002f );
 		if ( a == alpha || (Math.Abs( a - alpha ) < 0.002f && a > 0 && a < 1) ) return;
 		alpha = a;
 		for ( int i = 0; i < drawn.Count; i++ )

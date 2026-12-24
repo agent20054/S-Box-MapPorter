@@ -190,7 +190,7 @@ to them directly, but conditions in the script, such as "admins only", are lost.
 | Problem | What to do |
 |---|---|
 | The lighting is patchy | Open the scene in s&box, let it load, and convert again. The report should then say `lightmap layout from s&box`. If it says `lightmap layout predicted`, MapPorter didn't find s&box's file: pass `--sbox`. |
-| Doors and buttons don't work with your gamemode | Maps converted before v131 use component names that a gamemode may use too. Convert them again. |
+| Doors and buttons don't work with your gamemode | Maps converted before v132 use component names that a gamemode may use too. Convert them again. |
 | Pink or missing textures, missing models | Run `scan`. It lists what is missing and where it is used. Subscribe to the addons the map needs, or pass their folder with `--content`. |
 | You added an addon and nothing changed | Garry's Mod may not have downloaded it yet. If it is in Garry's Mod's own folder, use `--reindex`. |
 | Your changes to the scene are gone | A new conversion overwrites the map's scene. Keep your own changes in a separate scene or prefab. |

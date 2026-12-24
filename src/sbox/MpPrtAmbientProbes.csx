@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 /// <summary>Written by MapPorter. Loads GMod's ambient light for models (the BSP's leaf ambient cubes, resampled on a grid)
 /// into the light probe volume on this object, so props and players are lit as in GMod.</summary>
-public sealed class GmdAmbientProbes : Component, Component.ExecuteInEditor
+public sealed class MpPrtAmbientProbes : Component, Component.ExecuteInEditor
 {
 	[Property] public string DataPath { get; set; } = "";
 	/// <summary>Changes with the file's content: the editor keeps files it has read, so a new bake needs a new key.</summary>

@@ -4,76 +4,76 @@ using System.Collections.Generic;
 // Runtime behaviour for brush entities converted from Source maps by MapPorter.
 // A script file (.csx): addon projects load these, not compiled C# code.
 // Written in plain C# (no pattern matching, LINQ, lambdas, tuples or async) because the script interpreter supports a subset.
-//   GmdMover        func_door / func_movelinear: slides along a direction
-//   GmdButton       func_button: fires outputs like "Elevator1,Open,,1"
-//   GmdDoorRotating prop_door_rotating: swings around its hinge
-//   GmdPressRelay   on each brush piece, so the Use key reaches the entity on its parent
+//   MpPrtMover        func_door / func_movelinear: slides along a direction
+//   MpPrtButton       func_button: fires outputs like "Elevator1,Open,,1"
+//   MpPrtDoorRotating prop_door_rotating: swings around its hinge
+//   MpPrtPressRelay   on each brush piece, so the Use key reaches the entity on its parent
 
 /// <summary>Runs the map's entities. A big map has a thousand of them and nearly all are at rest, so only those that are
 /// moving, waiting or watching do any work, and finding one by its name doesn't search the map. Made when first needed, one
 /// for each scene.</summary>
-public sealed class GmdWorld : Component
+public sealed class MpPrtWorld : Component
 {
 	/// <summary>Every enabled entity, in the order they were enabled.</summary>
-	public readonly List<GmdEntity> All = new List<GmdEntity>();
-	readonly Dictionary<string, List<GmdEntity>> byName = new Dictionary<string, List<GmdEntity>>();
-	readonly List<GmdEntity> awake = new List<GmdEntity>();
-	readonly List<GmdEntity> step = new List<GmdEntity>();
-	readonly List<GmdLadder> ladders = new List<GmdLadder>();
+	public readonly List<MpPrtEntity> All = new List<MpPrtEntity>();
+	readonly Dictionary<string, List<MpPrtEntity>> byName = new Dictionary<string, List<MpPrtEntity>>();
+	readonly List<MpPrtEntity> awake = new List<MpPrtEntity>();
+	readonly List<MpPrtEntity> step = new List<MpPrtEntity>();
+	readonly List<MpPrtLadder> ladders = new List<MpPrtLadder>();
 	/// <summary>The players, read once a step.</summary>
 	public readonly List<PlayerController> Players = new List<PlayerController>();
 
-	public static GmdWorld Of( Scene scene )
+	public static MpPrtWorld Of( Scene scene )
 	{
-		foreach ( GmdWorld w in scene.GetAllComponents<GmdWorld>() ) return w;
+		foreach ( MpPrtWorld w in scene.GetAllComponents<MpPrtWorld>() ) return w;
 		GameObject go = scene.CreateObject( true );
 		go.Name = "MapPorter entities";
 		go.NetworkMode = NetworkMode.Never;
-		return go.Components.Create<GmdWorld>();
+		return go.Components.Create<MpPrtWorld>();
 	}
 
-	public void Add( GmdEntity e )
+	public void Add( MpPrtEntity e )
 	{
 		if ( All.Contains( e ) ) return;
 		All.Add( e );
 		Index( e );
 	}
 
-	void Index( GmdEntity e )
+	void Index( MpPrtEntity e )
 	{
 		string n = e.TargetName.ToLower();
 		if ( n == "" ) return;
-		List<GmdEntity> list = null;
-		if ( !byName.TryGetValue( n, out list ) ) { list = new List<GmdEntity>(); byName[n] = list; }
+		List<MpPrtEntity> list = null;
+		if ( !byName.TryGetValue( n, out list ) ) { list = new List<MpPrtEntity>(); byName[n] = list; }
 		list.Add( e );
 	}
 
-	void Unindex( GmdEntity e )
+	void Unindex( MpPrtEntity e )
 	{
-		List<GmdEntity> list = null;
+		List<MpPrtEntity> list = null;
 		if ( byName.TryGetValue( e.TargetName.ToLower(), out list ) ) list.Remove( e );
 	}
 
-	public void Remove( GmdEntity e )
+	public void Remove( MpPrtEntity e )
 	{
 		All.Remove( e );
 		awake.Remove( e );
 		Unindex( e );
 	}
 
-	public void Rename( GmdEntity e, string name )
+	public void Rename( MpPrtEntity e, string name )
 	{
 		Unindex( e );
 		e.TargetName = name;
 		Index( e );
 	}
 
-	public void Wake( GmdEntity e ) { awake.Add( e ); }
-	public void Add( GmdLadder l ) { ladders.Add( l ); }
-	public void Remove( GmdLadder l ) { ladders.Remove( l ); }
+	public void Wake( MpPrtEntity e ) { awake.Add( e ); }
+	public void Add( MpPrtLadder l ) { ladders.Add( l ); }
+	public void Remove( MpPrtLadder l ) { ladders.Remove( l ); }
 
 	/// <summary>Adds the entities with this name to a list ("name*" matches a prefix, as in Source).</summary>
-	public void Find( string name, List<GmdEntity> into )
+	public void Find( string name, List<MpPrtEntity> into )
 	{
 		string n = name.ToLower();
 		if ( n.EndsWith( "*" ) && n.Length > 1 )
@@ -82,15 +82,15 @@ public sealed class GmdWorld : Component
 			for ( int i = 0; i < All.Count; i++ ) if ( All[i].TargetName.ToLower().StartsWith( n ) ) into.Add( All[i] );
 			return;
 		}
-		List<GmdEntity> list = null;
+		List<MpPrtEntity> list = null;
 		if ( byName.TryGetValue( n, out list ) ) into.AddRange( list );
 	}
 
-	public GmdEntity First( string name )
+	public MpPrtEntity First( string name )
 	{
 		if ( !name.EndsWith( "*" ) )
 		{
-			List<GmdEntity> list = null;
+			List<MpPrtEntity> list = null;
 			if ( byName.TryGetValue( name.ToLower(), out list ) && list.Count > 0 ) return list[0];
 			return null;
 		}
@@ -114,7 +114,7 @@ public sealed class GmdWorld : Component
 		step.AddRange( awake );
 		for ( int i = 0; i < step.Count; i++ )
 		{
-			GmdEntity e = step[i];
+			MpPrtEntity e = step[i];
 			if ( !e.IsValid || !e.Awake || e.Run() ) continue;
 			e.Awake = false;
 			awake.Remove( e );
@@ -123,7 +123,7 @@ public sealed class GmdWorld : Component
 }
 
 /// <summary>A named map entity that outputs can target (the Source "targetname").</summary>
-public class GmdEntity : Component
+public class MpPrtEntity : Component
 {
 	[Property] public string TargetName { get; set; } = "";
 
@@ -142,15 +142,15 @@ public class GmdEntity : Component
 	/// <summary>Names given to players by "!activator,AddOutput,targetname X" (a Source teleport trick).</summary>
 	public static readonly Dictionary<string, GameObject> Aliases = new Dictionary<string, GameObject>();
 
-	GmdWorld world;
+	MpPrtWorld world;
 	/// <summary>Whether it runs every step. It falls asleep by itself once it is at rest.</summary>
 	public bool Awake { get; set; }
 
-	protected GmdWorld World
+	protected MpPrtWorld World
 	{
 		get
 		{
-			if ( world == null || !world.IsValid ) { world = GmdWorld.Of( Scene ); world.Add( this ); }
+			if ( world == null || !world.IsValid ) { world = MpPrtWorld.Of( Scene ); world.Add( this ); }
 			return world;
 		}
 	}
@@ -280,14 +280,14 @@ public class GmdEntity : Component
 				GameObject who = activator;
 				if ( who == null ) foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() ) { who = p.GameObject; break; }
 				if ( who == null ) continue;
-				GmdEntity me = who.GetComponent<GmdEntity>();
+				MpPrtEntity me = who.GetComponent<MpPrtEntity>();
 				if ( me != null ) { Deliver( me, lin, input, param, activator ); continue; }
 				// a player: AddOutput targetname, and which fog it sees
 				if ( lin == "addoutput" ) Rename( who, param );
-				else if ( lin == "setfogcontroller" ) GmdFog.Activate( Scene, param );
+				else if ( lin == "setfogcontroller" ) MpPrtFog.Activate( Scene, param );
 				continue;
 			}
-			List<GmdEntity> hit = new List<GmdEntity>();
+			List<MpPrtEntity> hit = new List<MpPrtEntity>();
 			World.Find( want, hit );
 			for ( int h = 0; h < hit.Count; h++ ) if ( hit[h].IsValid ) Deliver( hit[h], lin, input, param, activator );
 		}
@@ -296,7 +296,7 @@ public class GmdEntity : Component
 	protected virtual void Tick() { }
 
 	/// <summary>Inputs every entity understands, then the entity's own.</summary>
-	static void Deliver( GmdEntity e, string lin, string input, string param, GameObject activator )
+	static void Deliver( MpPrtEntity e, string lin, string input, string param, GameObject activator )
 	{
 		if ( lin == "kill" ) { e.GameObject.Destroy(); return; }
 		if ( lin == "fireuser1" ) { e.Fire( e.OnUser1, activator ); return; }
@@ -329,10 +329,10 @@ public class GmdEntity : Component
 	}
 
 	/// <summary>The first map entity with this name ("name*" matches a prefix, as in Source).</summary>
-	public static GmdEntity FindEntity( Scene scene, string name )
+	public static MpPrtEntity FindEntity( Scene scene, string name )
 	{
 		if ( name == null || name == "" ) return null;
-		return GmdWorld.Of( scene ).First( name );
+		return MpPrtWorld.Of( scene ).First( name );
 	}
 
 	/// <summary>Moves a player (or any object) to a spot, optionally facing a yaw, and stops it.</summary>
@@ -367,7 +367,7 @@ public class GmdEntity : Component
 }
 
 /// <summary>func_door / func_movelinear: slides between closed (0) and open (1).</summary>
-public class GmdMover : GmdEntity
+public class MpPrtMover : MpPrtEntity
 {
 	/// <summary>World direction it opens towards.</summary>
 	[Property] public Vector3 MoveDirection { get; set; } = Vector3.Up;
@@ -537,7 +537,7 @@ public class GmdMover : GmdEntity
 }
 
 /// <summary>func_button: fires its outputs when used.</summary>
-public class GmdButton : GmdEntity
+public class MpPrtButton : MpPrtEntity
 {
 	/// <summary>Fired when the button is shot or hit (Source's OnDamaged).</summary>
 	[Property, TextArea] public string OnDamaged { get; set; } = "";
@@ -620,7 +620,7 @@ public class GmdButton : GmdEntity
 }
 
 /// <summary>prop_door_rotating: swings around its hinge (the model origin) away from whoever opens it.</summary>
-public class GmdDoorRotating : GmdEntity, Component.IPressable
+public class MpPrtDoorRotating : MpPrtEntity, Component.IPressable
 {
 	[Property] public float Distance { get; set; } = 90;
 	/// <summary>func_door_rotating: closed in the map, but swings open at once when the game starts.</summary>
@@ -696,14 +696,14 @@ public class GmdDoorRotating : GmdEntity, Component.IPressable
 	public void Open( GameObject activator )
 	{
 		OpenSelf( activator );
-		GmdDoorRotating other = Partner();
+		MpPrtDoorRotating other = Partner();
 		if ( other != null ) other.OpenSelf( activator );
 	}
 
 	public void Close()
 	{
 		CloseSelf();
-		GmdDoorRotating other = Partner();
+		MpPrtDoorRotating other = Partner();
 		if ( other != null ) other.CloseSelf();
 	}
 
@@ -744,9 +744,9 @@ public class GmdDoorRotating : GmdEntity, Component.IPressable
 	protected override bool Busy() { return Angle != Goal || (Goal != 0 && closesItself && Wait >= 0); }
 
 	/// <summary>The door named by Slave, or the door that names this one as its slave.</summary>
-	GmdDoorRotating Partner()
+	MpPrtDoorRotating Partner()
 	{
-		foreach ( GmdDoorRotating d in Scene.GetAllComponents<GmdDoorRotating>() )
+		foreach ( MpPrtDoorRotating d in Scene.GetAllComponents<MpPrtDoorRotating>() )
 		{
 			if ( d == this ) continue;
 			if ( Slave != "" && d.TargetName.ToLower() == Slave.ToLower() ) return d;
@@ -804,31 +804,31 @@ public class GmdDoorRotating : GmdEntity, Component.IPressable
 	}
 }
 
-/// <summary>Lets the Use key on a brush piece reach the GmdEntity on its parent.</summary>
-public class GmdPressRelay : Component, Component.IPressable
+/// <summary>Lets the Use key on a brush piece reach the MpPrtEntity on its parent.</summary>
+public class MpPrtPressRelay : Component, Component.IPressable
 {
-	GmdEntity Target()
+	MpPrtEntity Target()
 	{
 		if ( GameObject.Parent == null ) return null;
-		return GameObject.Parent.GetComponent<GmdEntity>();
+		return GameObject.Parent.GetComponent<MpPrtEntity>();
 	}
 
 	IPressable.Tooltip? IPressable.GetTooltip( IPressable.Event e )
 	{
-		GmdEntity t = Target();
+		MpPrtEntity t = Target();
 		if ( t == null || !t.CanUse() ) return null;
 		return new IPressable.Tooltip( "Use", "touch_app", null );
 	}
 
 	bool IPressable.CanPress( IPressable.Event e )
 	{
-		GmdEntity t = Target();
+		MpPrtEntity t = Target();
 		return t != null && t.CanUse();
 	}
 
 	bool IPressable.Press( IPressable.Event e )
 	{
-		GmdEntity t = Target();
+		MpPrtEntity t = Target();
 		if ( t == null ) return false;
 		GameObject who = null;
 		if ( e.Source != null ) who = e.Source.GameObject;
@@ -837,7 +837,7 @@ public class GmdPressRelay : Component, Component.IPressable
 }
 
 /// <summary>trigger_multiple / trigger_once: fires outputs when players walk in and out of a volume.</summary>
-public class GmdTrigger : GmdEntity
+public class MpPrtTrigger : MpPrtEntity
 {
 	[Property] public Vector3 Extents { get; set; } = new Vector3( 32, 32, 32 );
 	/// <summary>The brushes inside the box when it isn't one plain box: "nx ny nz distance" for each side, sides separated by
@@ -978,7 +978,7 @@ public class GmdTrigger : GmdEntity
 
 	void Teleport( GameObject who )
 	{
-		GmdEntity dest = FindEntity( Scene, TeleportTo );
+		MpPrtEntity dest = FindEntity( Scene, TeleportTo );
 		if ( dest == null )
 		{
 			if ( notFound != TeleportTo ) Log.Info( "MapPorter: " + TargetName + " teleports to " + TeleportTo + " (not found)" );
@@ -987,7 +987,7 @@ public class GmdTrigger : GmdEntity
 		}
 		Log.Info( "MapPorter: " + TargetName + " teleports to " + TeleportTo );
 		Vector3 pos = dest.WorldPosition;
-		GmdEntity mark = Landmark == "" ? null : FindEntity( Scene, Landmark );
+		MpPrtEntity mark = Landmark == "" ? null : FindEntity( Scene, Landmark );
 		if ( mark != null ) pos = pos + (who.WorldPosition - mark.WorldPosition);
 		MoveTo( who, pos, mark == null, dest.WorldRotation.Yaw() );
 		// they stay in "inside" until the next tick finds them gone, which fires OnEndTouch
@@ -1019,7 +1019,7 @@ public class GmdTrigger : GmdEntity
 }
 
 /// <summary>logic_relay / logic_auto: passes a Trigger input (or the map starting) on to its outputs.</summary>
-public class GmdLogic : GmdEntity
+public class MpPrtLogic : MpPrtEntity
 {
 	[Property] public bool AutoFire { get; set; }
 	[Property] public bool Disabled { get; set; }
@@ -1054,7 +1054,7 @@ public class GmdLogic : GmdEntity
 }
 
 /// <summary>point_teleport: moves a named entity (or the player who caused it) here on Teleport.</summary>
-public class GmdPointTeleport : GmdEntity
+public class MpPrtPointTeleport : MpPrtEntity
 {
 	[Property] public string Target { get; set; } = "";
 
@@ -1072,7 +1072,7 @@ public class GmdPointTeleport : GmdEntity
 		if ( input.ToLower() == "teleportentity" || Target.ToLower() == "!activator" || Target.ToLower() == "!player" ) who = activator;
 		else
 		{
-			GmdEntity e = FindEntity( Scene, Target );
+			MpPrtEntity e = FindEntity( Scene, Target );
 			if ( e != null ) who = e.GameObject;
 			else if ( Aliases.ContainsKey( Target.ToLower() ) ) who = Aliases[Target.ToLower()];
 		}
@@ -1086,7 +1086,7 @@ public class GmdPointTeleport : GmdEntity
 }
 
 /// <summary>logic_timer: fires OnTimer every RefireTime seconds (or a random time between the bounds).</summary>
-public class GmdTimer : GmdEntity
+public class MpPrtTimer : MpPrtEntity
 {
 	[Property] public float RefireTime { get; set; } = 1;
 	[Property] public bool UseRandomTime { get; set; }
@@ -1127,7 +1127,7 @@ public class GmdTimer : GmdEntity
 }
 
 /// <summary>math_counter: a number other entities add to; fires OnHitMax / OnHitMin at its limits.</summary>
-public class GmdCounter : GmdEntity
+public class MpPrtCounter : MpPrtEntity
 {
 	[Property] public float Value { get; set; }
 	[Property] public float Min { get; set; }
@@ -1163,7 +1163,7 @@ public class GmdCounter : GmdEntity
 }
 
 /// <summary>logic_case: compares InValue against Case01..Case16 and fires the matching OnCaseNN.</summary>
-public class GmdCase : GmdEntity
+public class MpPrtCase : MpPrtEntity
 {
 	[Property] public string Cases { get; set; } = "";
 	[Property, TextArea] public string CaseOutputs { get; set; } = "";
@@ -1194,7 +1194,7 @@ public class GmdCase : GmdEntity
 }
 
 /// <summary>func_brush / func_wall_toggle and named props: shown, hidden and made solid or not by outputs.</summary>
-public class GmdBrush : GmdEntity
+public class MpPrtBrush : MpPrtEntity
 {
 	[Property] public bool StartDisabled { get; set; }
 
@@ -1251,7 +1251,7 @@ public class GmdBrush : GmdEntity
 }
 
 /// <summary>prop_dynamic with animations: moves one child per bone through the model's own sequences (converted from the .mdl).</summary>
-public class GmdAnimProp : GmdEntity
+public class MpPrtAnimProp : MpPrtEntity
 {
 	[Property] public string Parents { get; set; } = "";
 	[Property, TextArea] public string Animations { get; set; } = "";
@@ -1407,7 +1407,7 @@ public class GmdAnimProp : GmdEntity
 }
 
 /// <summary>env_fog_controller: one fog of the map. SetFogController on a player switches to the named one.</summary>
-public class GmdFog : GmdEntity
+public class MpPrtFog : MpPrtEntity
 {
 	/// <summary>Whether this controller has fog at all (fogenable); one without fog switches fog off.</summary>
 	[Property] public bool FogOn { get; set; } = true;
@@ -1416,9 +1416,9 @@ public class GmdFog : GmdEntity
 	{
 		string n = name.Trim().ToLower();
 		bool found = false;
-		foreach ( GmdFog f in scene.GetAllComponents<GmdFog>() ) if ( f.TargetName.ToLower() == n ) found = true;
+		foreach ( MpPrtFog f in scene.GetAllComponents<MpPrtFog>() ) if ( f.TargetName.ToLower() == n ) found = true;
 		if ( !found ) return;
-		foreach ( GmdFog f in scene.GetAllComponents<GmdFog>() )
+		foreach ( MpPrtFog f in scene.GetAllComponents<MpPrtFog>() )
 		{
 			Fog fog = f.GameObject.Components.Get<Fog>( FindMode.EverythingInSelf );
 			if ( fog != null ) fog.Enabled = f.TargetName.ToLower() == n && f.FogOn;
@@ -1427,8 +1427,8 @@ public class GmdFog : GmdEntity
 }
 
 /// <summary>color_correction: a colour lookup table over the whole screen, switched by Enable/Disable and fading with
-/// distance between its falloff radii (C_ColorCorrection). GmdColorGrade draws it.</summary>
-public class GmdColorCorrection : GmdEntity
+/// distance between its falloff radii (C_ColorCorrection). MpPrtColorGrade draws it.</summary>
+public class MpPrtColorCorrection : MpPrtEntity
 {
 	[Property] public string TablePath { get; set; } = "";
 	[Property] public float MinFalloff { get; set; } = -1;
@@ -1482,7 +1482,7 @@ public class GmdColorCorrection : GmdEntity
 /// <summary>A func_areaportalwindow's window brush: a cheap stand-in for the room behind it. As in Source
 /// (C_FuncAreaPortalWindow::GetDistanceBlend) its opacity follows the distance to it: TranslucencyLimit up to FadeStart,
 /// rising to fully solid at FadeEnd. At zero it isn't drawn at all.</summary>
-public class GmdFadeBrush : Component
+public class MpPrtFadeBrush : Component
 {
 	[Property] public float FadeStart { get; set; } = 128;
 	[Property] public float FadeEnd { get; set; } = 512;
@@ -1529,7 +1529,7 @@ public class GmdFadeBrush : Component
 }
 
 /// <summary>path_track: one corner of a train's path. Trains move from corner to corner and fire OnPass at each.</summary>
-public class GmdPathTrack : GmdEntity
+public class MpPrtPathTrack : MpPrtEntity
 {
 	[Property] public string Next { get; set; } = "";
 	[Property] public string AltPath { get; set; } = "";
@@ -1543,16 +1543,16 @@ public class GmdPathTrack : GmdEntity
 	bool useAlt;
 	bool fired;
 
-	public GmdPathTrack NextNode()
+	public MpPrtPathTrack NextNode()
 	{
 		string n = Next;
 		if ( useAlt && AltPath != "" ) n = AltPath;
-		return FindEntity( Scene, n ) as GmdPathTrack;
+		return FindEntity( Scene, n ) as MpPrtPathTrack;
 	}
 
-	public GmdPathTrack PrevNode()
+	public MpPrtPathTrack PrevNode()
 	{
-		foreach ( GmdPathTrack p in Scene.GetAllComponents<GmdPathTrack>() )
+		foreach ( MpPrtPathTrack p in Scene.GetAllComponents<MpPrtPathTrack>() )
 			if ( p != this && p.NextNode() == this ) return p;
 		return null;
 	}
@@ -1577,7 +1577,7 @@ public class GmdPathTrack : GmdEntity
 }
 
 /// <summary>func_tanktrain / func_tracktrain: rides along its path_track chain, carrying everything parented to it (an elevator, a lift, a shuttle).</summary>
-public class GmdTrain : GmdEntity
+public class MpPrtTrain : MpPrtEntity
 {
 	[Property] public string FirstPath { get; set; } = "";
 	[Property] public float MaxSpeed { get; set; } = 100;
@@ -1589,8 +1589,8 @@ public class GmdTrain : GmdEntity
 	[Property] public string MoveSound { get; set; } = "";
 	[Property] public string StopSound { get; set; } = "";
 
-	GmdPathTrack current;
-	GmdPathTrack goal;
+	MpPrtPathTrack current;
+	MpPrtPathTrack goal;
 	bool ready;
 	bool moving;
 	bool forward = true;
@@ -1599,7 +1599,7 @@ public class GmdTrain : GmdEntity
 	void Init()
 	{
 		ready = true;
-		current = FindEntity( Scene, FirstPath ) as GmdPathTrack;
+		current = FindEntity( Scene, FirstPath ) as MpPrtPathTrack;
 		if ( current == null ) return;
 		WorldPosition = current.WorldPosition + Vector3.Up * Height;
 		goal = current.NextNode();
@@ -1635,11 +1635,11 @@ public class GmdTrain : GmdEntity
 		if ( fwd != forward )
 		{
 			forward = fwd;
-			if ( goal != null && goal != current ) { GmdPathTrack t = goal; goal = current; current = t; return; }
+			if ( goal != null && goal != current ) { MpPrtPathTrack t = goal; goal = current; current = t; return; }
 		}
 		if ( goal == null || goal == current )
 		{
-			GmdPathTrack n = forward ? current.NextNode() : current.PrevNode();
+			MpPrtPathTrack n = forward ? current.NextNode() : current.PrevNode();
 			// at the end of the line: head for the last corner, which logic may have moved
 			goal = n != null && !n.Disabled ? n : current;
 		}
@@ -1659,12 +1659,12 @@ public class GmdTrain : GmdEntity
 		float step = speed * WorldScale.x * Time.Delta;
 		if ( dist > step && dist > 0.01f ) { WorldPosition = WorldPosition + delta * (step / dist); return; }
 		WorldPosition = target;
-		GmdPathTrack at = goal;
+		MpPrtPathTrack at = goal;
 		current = at;
 		if ( at.Speed > 0 ) speed = at.Speed;
 		at.Passed( GameObject );
 		Fire( OnNext, GameObject );
-		GmdPathTrack n = forward ? at.NextNode() : at.PrevNode();
+		MpPrtPathTrack n = forward ? at.NextNode() : at.PrevNode();
 		if ( n == null || n.Disabled ) { goal = at; Halt(); return; }
 		goal = n;
 		if ( n.Teleport ) { WorldPosition = n.WorldPosition + Vector3.Up * Height; }
@@ -1697,7 +1697,7 @@ public class GmdTrain : GmdEntity
 		}
 		else if ( i == "teleporttopathtrack" || i == "moveto" || i == "movetopathnode" )
 		{
-			GmdPathTrack p = FindEntity( Scene, param.Trim() ) as GmdPathTrack;
+			MpPrtPathTrack p = FindEntity( Scene, param.Trim() ) as MpPrtPathTrack;
 			if ( p == null ) return;
 			if ( i == "teleporttopathtrack" ) { WorldPosition = p.WorldPosition + Vector3.Up * Height; current = p; goal = forward ? p.NextNode() : p.PrevNode(); if ( goal == null ) goal = p; }
 			else { goal = p; speed = MaxSpeed; Begin(); }
@@ -1706,7 +1706,7 @@ public class GmdTrain : GmdEntity
 }
 
 /// <summary>logic_measure_movement: copies how one object moves relative to a reference onto another (often a path corner, to steer a train).</summary>
-public class GmdMeasureMovement : GmdEntity
+public class MpPrtMeasureMovement : MpPrtEntity
 {
 	[Property] public string MeasureTarget { get; set; } = "";
 	[Property] public string MeasureReference { get; set; } = "";
@@ -1724,7 +1724,7 @@ public class GmdMeasureMovement : GmdEntity
 		if ( name == null || name == "" ) return null;
 		string n = name.ToLower();
 		if ( n == "!player" ) { foreach ( PlayerController p in Scene.GetAllComponents<PlayerController>() ) return p.GameObject; return null; }
-		GmdEntity e = FindEntity( Scene, name );
+		MpPrtEntity e = FindEntity( Scene, name );
 		if ( e != null ) return e.GameObject;
 		GameObject a = null;
 		if ( Aliases.TryGetValue( n, out a ) ) return a;
@@ -1760,7 +1760,7 @@ public class GmdMeasureMovement : GmdEntity
 }
 
 /// <summary>ambient_generic: a sound the map plays, stops or toggles by outputs (or that plays from the start).</summary>
-public class GmdSound : GmdEntity
+public class MpPrtSound : MpPrtEntity
 {
 	[Property] public string Sound { get; set; } = "";
 	[Property] public float Radius { get; set; } = 1250;
@@ -1825,7 +1825,7 @@ public class GmdSound : GmdEntity
 }
 
 /// <summary>env_fade: fades the screen to a colour (or from it), holds, then clears.</summary>
-public class GmdFade : GmdEntity
+public class MpPrtFade : MpPrtEntity
 {
 	[Property] public Color FadeColor { get; set; } = Color.Black;
 	[Property] public float Duration { get; set; } = 2;
@@ -1866,9 +1866,9 @@ public class GmdFade : GmdEntity
 	protected override void OnUpdate()
 	{
 		if ( Scene.IsEditor ) return;
-		GmdFade first = null;
+		MpPrtFade first = null;
 		float a = 0;
-		foreach ( GmdFade f in Scene.GetAllComponents<GmdFade>() )
+		foreach ( MpPrtFade f in Scene.GetAllComponents<MpPrtFade>() )
 		{
 			if ( first == null ) first = f;
 			float fa = f.Alpha();
@@ -1895,7 +1895,7 @@ public class GmdFade : GmdEntity
 
 /// <summary>A named light the map switches (light, light_spot with TurnOn/TurnOff): GMod keeps its light in a
 /// separate lightmap style, so here it is a realtime light, on or off.</summary>
-public class GmdLight : GmdEntity
+public class MpPrtLight : MpPrtEntity
 {
 	[Property] public bool StartOn { get; set; } = true;
 
@@ -1926,7 +1926,7 @@ public class GmdLight : GmdEntity
 
 /// <summary>func_useableladder's ends: a climbing player who reaches the top (or bottom) is moved to the nearest
 /// info_ladder_dismount there, as Source does, instead of having to scramble off the ladder trigger.</summary>
-public class GmdLadder : Component
+public class MpPrtLadder : Component
 {
 	[Property] public Vector3 Top { get; set; }
 	[Property] public Vector3 Bottom { get; set; }
@@ -1934,12 +1934,12 @@ public class GmdLadder : Component
 
 	List<Vector3> points;
 
-	GmdWorld world;
+	MpPrtWorld world;
 
 	protected override void OnStart()
 	{
 		if ( Scene.IsEditor ) return;
-		world = GmdWorld.Of( Scene );
+		world = MpPrtWorld.Of( Scene );
 		world.Add( this );
 	}
 
@@ -1996,7 +1996,7 @@ public class GmdLadder : Component
 }
 
 /// <summary>env_sprite, point_spotlight, env_laser: shown and hidden by their inputs, like Source's TurnOn/ShowSprite.</summary>
-public class GmdRenderToggle : GmdEntity
+public class MpPrtRenderToggle : MpPrtEntity
 {
 	[Property] public bool StartOn { get; set; } = true;
 
@@ -2028,7 +2028,7 @@ public class GmdRenderToggle : GmdEntity
 
 /// <summary>point_template: the entities it names are hidden at the start (unless kept) and a copy of them is spawned
 /// on ForceSpawn, as Source re-creates them.</summary>
-public class GmdTemplate : GmdEntity
+public class MpPrtTemplate : MpPrtEntity
 {
 	[Property] public string Templates { get; set; } = "";
 	[Property] public bool KeepTemplates { get; set; }
@@ -2044,7 +2044,7 @@ public class GmdTemplate : GmdEntity
 		for ( int n = 0; n < names.Length; n++ )
 		{
 			if ( names[n] == "" ) continue;
-			List<GmdEntity> named = new List<GmdEntity>();
+			List<MpPrtEntity> named = new List<MpPrtEntity>();
 			World.Find( names[n], named );
 			for ( int e = 0; e < named.Count; e++ ) if ( !originals.Contains( named[e].GameObject ) ) originals.Add( named[e].GameObject );
 		}
@@ -2068,7 +2068,7 @@ public class GmdTemplate : GmdEntity
 /// <summary>func_areaportal / func_areaportalwindow: one areaportal of the map, open or closed. A door's portal is open
 /// from the moment the door starts opening until it has fully closed (as Source's doors set it); otherwise the
 /// Open / Close / Toggle inputs set it. A window's portal is open while the viewer is within FadeDist of it.</summary>
-public class GmdAreaPortal : GmdEntity
+public class MpPrtAreaPortal : MpPrtEntity
 {
 	[Property] public int PortalKey { get; set; }
 	/// <summary>The door this portal follows (its "target").</summary>
@@ -2079,7 +2079,7 @@ public class GmdAreaPortal : GmdEntity
 
 	bool open;
 	bool started;
-	List<GmdEntity> doors;
+	List<MpPrtEntity> doors;
 
 	protected override void OnStart() { open = StartOpen; started = true; base.OnStart(); }
 
@@ -2091,24 +2091,24 @@ public class GmdAreaPortal : GmdEntity
 		else if ( i == "toggle" ) open = !open;
 	}
 
-	/// <summary>Whether the portal is open now (windows are decided by GmdVisibility, which knows where the portal is).</summary>
+	/// <summary>Whether the portal is open now (windows are decided by MpPrtVisibility, which knows where the portal is).</summary>
 	public bool IsOpen()
 	{
 		if ( !started ) { open = StartOpen; started = true; }
 		if ( Door == "" ) return open;
 		if ( doors == null )
 		{
-			doors = new List<GmdEntity>();
-			List<GmdEntity> named = new List<GmdEntity>();
+			doors = new List<MpPrtEntity>();
+			List<MpPrtEntity> named = new List<MpPrtEntity>();
 			World.Find( Door, named );
-			for ( int e = 0; e < named.Count; e++ ) if ( named[e] is GmdMover || named[e] is GmdDoorRotating ) doors.Add( named[e] );
+			for ( int e = 0; e < named.Count; e++ ) if ( named[e] is MpPrtMover || named[e] is MpPrtDoorRotating ) doors.Add( named[e] );
 		}
 		if ( doors.Count == 0 ) return open;
 		for ( int k = 0; k < doors.Count; k++ )
 		{
-			GmdMover m = doors[k] as GmdMover;
+			MpPrtMover m = doors[k] as MpPrtMover;
 			if ( m != null && (m.Position > 0.0001f || m.Goal > 0) ) return true;
-			GmdDoorRotating r = doors[k] as GmdDoorRotating;
+			MpPrtDoorRotating r = doors[k] as MpPrtDoorRotating;
 			if ( r != null && (MathF.Abs( r.Angle ) > 0.01f || MathF.Abs( r.Goal ) > 0.01f) ) return true;
 		}
 		return false;
@@ -2120,7 +2120,7 @@ public class GmdAreaPortal : GmdEntity
 /// it: a huge prop such as a sky dome that passes through closed rooms never shows inside them. The entity's areas are
 /// found as the engine finds them (CM_BoxLeafnums over its bounds, at most 128 leaves: the first area, then the last
 /// different one). Everything comes from the map's own BSP tree, leaf areas and areaportals.</summary>
-public class GmdVisibility : Component
+public class MpPrtVisibility : Component
 {
 	[Property] public string DataPath { get; set; } = "";
 
@@ -2135,8 +2135,8 @@ public class GmdVisibility : Component
 	List<int> entA1 = new List<int>();
 	List<int> entA2 = new List<int>();
 	List<bool> entHidden = new List<bool>();
-	List<GmdAreaPortal> portals = new List<GmdAreaPortal>();
-	GmdAreaPortal[] pEnt;
+	List<MpPrtAreaPortal> portals = new List<MpPrtAreaPortal>();
+	MpPrtAreaPortal[] pEnt;
 	// this pass: 0 not looked at yet, 1 open, 2 closed
 	int[] pState;
 	float nextLook;
@@ -2213,15 +2213,15 @@ public class GmdVisibility : Component
 		if ( GameObject.Parent != null ) foreach ( GameObject g in GameObject.Parent.Children ) if ( g.Name == "Entities" ) { root = g; break; }
 		if ( root == null ) foreach ( GameObject g in Scene.Children ) if ( g.Name == "Entities" ) { root = g; break; }
 		if ( root == null ) { failed = true; return; }
-		foreach ( GmdAreaPortal ap in Scene.GetAllComponents<GmdAreaPortal>() ) portals.Add( ap );
-		pEnt = new GmdAreaPortal[pKey.Length];
+		foreach ( MpPrtAreaPortal ap in Scene.GetAllComponents<MpPrtAreaPortal>() ) portals.Add( ap );
+		pEnt = new MpPrtAreaPortal[pKey.Length];
 		pState = new int[pKey.Length];
 		for ( int i = 0; i < pKey.Length; i++ )
 			for ( int j = 0; j < portals.Count; j++ ) if ( portals[j].PortalKey == pKey[i] ) { pEnt[i] = portals[j]; break; }
 		List<int> leaves = new List<int>();
 		foreach ( GameObject g in root.Children )
 		{
-			if ( g.GetComponent<GmdAreaPortal>() != null ) continue;
+			if ( g.GetComponent<MpPrtAreaPortal>() != null ) continue;
 			BBox bb = g.GetBounds();
 			if ( bb.Size.Length < 0.01f ) continue;
 			leaves.Clear();
@@ -2241,7 +2241,7 @@ public class GmdVisibility : Component
 
 	bool PortalOpen( Vector3 eye, int index )
 	{
-		GmdAreaPortal ap = pEnt[index];
+		MpPrtAreaPortal ap = pEnt[index];
 		// a portal no entity controls stays open
 		if ( ap == null ) return true;
 		if ( ap.FadeDist > 0 )

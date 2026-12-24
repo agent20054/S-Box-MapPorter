@@ -4,7 +4,7 @@ using Sandbox.Rendering;
 
 /// <summary>Written by MapPorter. Draws the map's color_correction entities the way Source does: up to four lookup tables
 /// at once, each by its weight, over the finished image.</summary>
-public sealed class GmdColorGrade : BasePostProcess
+public sealed class MpPrtColorGrade : BasePostProcess
 {
 	static readonly Dictionary<string, Texture> Tables = new Dictionary<string, Texture>();
 
@@ -33,7 +33,7 @@ public sealed class GmdColorGrade : BasePostProcess
 		float[] weights = new float[4];
 		int n = 0;
 		float total = 0;
-		foreach ( GmdColorCorrection cc in Scene.GetAllComponents<GmdColorCorrection>() )
+		foreach ( MpPrtColorCorrection cc in Scene.GetAllComponents<MpPrtColorCorrection>() )
 		{
 			if ( n >= 4 ) break;
 			float w = cc.Weight( Camera.WorldPosition );

@@ -217,15 +217,16 @@ s&box's standard shader fades a solid material by leaving out pixels (alpha to c
   (`CBaseDoor::Spawn`). MapPorter took the map's spot as the open one, so the door started shut and closed into the wall.
   `func_movelinear` really is at its start position in the map. A door that starts open doesn't close by itself.
 
-## v131 (2026-12-24): component names that can't clash
-- Every runtime component now starts with `Gmd` (`GmdEntity`, `GmdMover`, `GmdButton`...), and so do the script files. Older notes
+## v131 and v132 (2026-12-24): component names that can't clash
+- Every runtime component now starts with `MpPrt`, short for MapPorter (`MpPrtEntity`, `MpPrtMover`, `MpPrtButton`...), and so do the
+  script files. v131 used `Gmd` and was never released. Older notes
   in this file use the `Map` names. Scenes store a component by its short class name, whatever its namespace, so a gamemode with
   its own `MapEntity` could take the place of ours.
 - The new scripts sit next to the old ones, so scenes from an older MapPorter keep working. When a conversion finds that no scene
-  or prefab in the project uses a `Map` component any more, it deletes the old scripts. Until then it lists the scenes that do.
+  or prefab in the project uses a `Map` or `Gmd` component any more, it deletes the old scripts. Until then it lists the scenes that do.
 - The lightmap layout is only saved in the editor. In a running game, brushes that start disabled were missing from it.
 - Entities at rest do no work. rp_republic_base has over a thousand entity components, and all of them ran every physics step. A
-  `GmdWorld` (made at run time, one per scene) now keeps the entities by name and runs only the awake ones. An input, an output or
+  `MpPrtWorld` (made at run time, one per scene) now keeps the entities by name and runs only the awake ones. An input, an output or
   the Use key wakes an entity, and it sleeps again when it has no output waiting and `Busy()` is false. Triggers, timers and touch
   doors stay awake while enabled. Ladders are only checked while somebody climbs.
 - A simulation of all four maps, with 60 to 250 random uses and trigger visits each, gives the same positions, outputs and teleports as

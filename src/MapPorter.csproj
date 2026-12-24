@@ -16,12 +16,12 @@
 
   <ItemGroup>
     <Compile Remove="sbox/**" />
-    <EmbeddedResource Include="sbox/GmdEntities.csx" LogicalName="GmdEntities.csx" />
-    <EmbeddedResource Include="sbox/GmdEffects.csx" LogicalName="GmdEffects.csx" />
-    <EmbeddedResource Include="sbox/GmdNavigation.csx" LogicalName="GmdNavigation.csx" />
-    <EmbeddedResource Include="sbox/GmdLightmapProbe.csx" LogicalName="GmdLightmapProbe.csx" />
-    <EmbeddedResource Include="sbox/GmdAmbientProbes.csx" LogicalName="GmdAmbientProbes.csx" />
-    <EmbeddedResource Include="sbox/GmdColorCorrection.csx" LogicalName="GmdColorCorrection.csx" />
+    <EmbeddedResource Include="sbox/MpPrtEntities.csx" LogicalName="MpPrtEntities.csx" />
+    <EmbeddedResource Include="sbox/MpPrtEffects.csx" LogicalName="MpPrtEffects.csx" />
+    <EmbeddedResource Include="sbox/MpPrtNavigation.csx" LogicalName="MpPrtNavigation.csx" />
+    <EmbeddedResource Include="sbox/MpPrtLightmapProbe.csx" LogicalName="MpPrtLightmapProbe.csx" />
+    <EmbeddedResource Include="sbox/MpPrtAmbientProbes.csx" LogicalName="MpPrtAmbientProbes.csx" />
+    <EmbeddedResource Include="sbox/MpPrtColorCorrection.csx" LogicalName="MpPrtColorCorrection.csx" />
     <EmbeddedResource Include="sbox/mapporter_color_correction.shader" LogicalName="mapporter_color_correction.shader" />
   </ItemGroup>
 </Project>

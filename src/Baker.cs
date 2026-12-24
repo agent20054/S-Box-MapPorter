@@ -242,7 +242,7 @@ static class Baker
 		// sky dome that passes through a closed room never shows there in GMod. Its parts in clusters its spot can't
 		// see are cut away. Cheap test first: a grid of points through the model's bounds.
 		var pvsCut = 0; var pvsCutTris = 0;
-		// Source hides an entity from players whose area its own areas don't connect to (GmdVisibility at run time): no cutting
+		// Source hides an entity from players whose area its own areas don't connect to (MpPrtVisibility at run time): no cutting
 		string PvsModel( string vmdl, Vector3 o, Quaternion r, float sc, string mdl, int skin ) => vmdl;
 
 
@@ -517,7 +517,7 @@ static class Baker
 			{
 				float LN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
 				var go = GameObject( name, origin, Quaternion.Identity );
-				AddComponent( go, Component( "GmdLogic",
+				AddComponent( go, Component( "MpPrtLogic",
 					("TargetName", K( "targetname" ) ?? ""),
 					("AutoFire", cls == "logic_auto"),
 					("OnTrigger", Outputs( e, cls == "logic_auto" ? "OnMapSpawn" : "OnTrigger" )),
@@ -534,40 +534,40 @@ static class Baker
 				switch ( cls )
 				{
 					case "env_shake":
-						comp = Component( "GmdShake", ("TargetName", K( "targetname" ) ?? ""), ("Amplitude", PN( "amplitude", 4 )), ("Frequency", PN( "frequency", 40 )),
+						comp = Component( "MpPrtShake", ("TargetName", K( "targetname" ) ?? ""), ("Amplitude", PN( "amplitude", 4 )), ("Frequency", PN( "frequency", 40 )),
 							("Duration", PN( "duration", 1 )), ("Radius", PN( "radius", 500 )), ("Everyone", (pflags & 1) != 0), ("InAir", (pflags & 4) != 0) );
 						break;
 					case "point_message":
 						if ( PN( "developeronly", 0 ) != 0 ) { handled++; continue; }
-						comp = Component( "GmdMessage", ("TargetName", K( "targetname" ) ?? ""), ("Message", K( "message" ) ?? ""), ("Radius", PN( "radius", 128 )), ("StartOn", (pflags & 1) == 0) );
+						comp = Component( "MpPrtMessage", ("TargetName", K( "targetname" ) ?? ""), ("Message", K( "message" ) ?? ""), ("Radius", PN( "radius", 128 )), ("StartOn", (pflags & 1) == 0) );
 						break;
 					// named points other entities move things to
 					case "info_teleport_destination" or "info_target" or "info_landmark" or "path_corner":
 						if ( K( "targetname" ) is not { Length: > 0 } ) break;
-						comp = Component( "GmdEntity", ("TargetName", K( "targetname" ) ?? "") );
+						comp = Component( "MpPrtEntity", ("TargetName", K( "targetname" ) ?? "") );
 						break;
 					case "path_track":
-						comp = Component( "GmdPathTrack", ("TargetName", K( "targetname" ) ?? ""), ("Next", K( "target" ) ?? ""), ("AltPath", K( "altpath" ) ?? ""),
+						comp = Component( "MpPrtPathTrack", ("TargetName", K( "targetname" ) ?? ""), ("Next", K( "target" ) ?? ""), ("AltPath", K( "altpath" ) ?? ""),
 							("Speed", PN( "speed", 0 )), ("Disabled", (pflags & 1) != 0), ("FireOnce", (pflags & 2) != 0), ("Teleport", (pflags & 16) != 0),
 							("OnPass", Outputs( e, "OnPass" )), ("OnTeleport", Outputs( e, "OnTeleport" )) );
 						break;
 					case "logic_measure_movement":
-						comp = Component( "GmdMeasureMovement", ("TargetName", K( "targetname" ) ?? ""),
+						comp = Component( "MpPrtMeasureMovement", ("TargetName", K( "targetname" ) ?? ""),
 							("MeasureTarget", K( "MeasureTarget" ) ?? ""), ("MeasureReference", K( "MeasureReference" ) ?? ""),
 							("Target", K( "Target" ) ?? ""), ("TargetReference", K( "TargetReference" ) ?? ""),
 							("TargetScale", PN( "TargetScale", 1 )), ("MeasureType", (int)PN( "MeasureType", 0 )) );
 						break;
 					case "point_teleport":
-						comp = Component( "GmdPointTeleport", ("TargetName", K( "targetname" ) ?? ""), ("Target", K( "target" ) ?? "") );
+						comp = Component( "MpPrtPointTeleport", ("TargetName", K( "targetname" ) ?? ""), ("Target", K( "target" ) ?? "") );
 						break;
 					case "logic_timer":
-						comp = Component( "GmdTimer", ("TargetName", K( "targetname" ) ?? ""),
+						comp = Component( "MpPrtTimer", ("TargetName", K( "targetname" ) ?? ""),
 							("RefireTime", PN( "RefireTime", 1 )), ("UseRandomTime", PN( "UseRandomTime", 0 ) != 0),
 							("LowerRandomBound", PN( "LowerRandomBound", 1 )), ("UpperRandomBound", PN( "UpperRandomBound", 5 )),
 							("Disabled", PN( "StartDisabled", 0 ) != 0), ("OnTimer", Outputs( e, "OnTimer" )) );
 						break;
 					case "math_counter":
-						comp = Component( "GmdCounter", ("TargetName", K( "targetname" ) ?? ""),
+						comp = Component( "MpPrtCounter", ("TargetName", K( "targetname" ) ?? ""),
 							("Value", PN( "startvalue", 0 )), ("Min", PN( "min", 0 )), ("Max", PN( "max", 0 )),
 							("Disabled", PN( "StartDisabled", 0 ) != 0),
 							("OnHitMax", Outputs( e, "OnHitMax" )), ("OnHitMin", Outputs( e, "OnHitMin" )) );
@@ -576,12 +576,12 @@ static class Baker
 					{
 						var tl = new List<string>();
 						for ( var ti = 1; ti <= 16; ti++ ) if ( K( $"Template{ti:00}" ) is { Length: > 0 } tpl ) tl.Add( tpl );
-						comp = Component( "GmdTemplate", ("TargetName", K( "targetname" ) ?? ""), ("Templates", string.Join( ",", tl )),
+						comp = Component( "MpPrtTemplate", ("TargetName", K( "targetname" ) ?? ""), ("Templates", string.Join( ",", tl )),
 							("KeepTemplates", (pflags & 1) != 0), ("OnEntitySpawned", Outputs( e, "OnEntitySpawned" )) );
 						break;
 					}
 					case "ambient_generic":
-						comp = Component( "GmdSound", ("TargetName", K( "targetname" ) ?? ""), ("Sound", sounds.Get( K( "message" ) ) ?? ""),
+						comp = Component( "MpPrtSound", ("TargetName", K( "targetname" ) ?? ""), ("Sound", sounds.Get( K( "message" ) ) ?? ""),
 							("Radius", PN( "radius", 1250 )), ("Volume", Math.Clamp( PN( "health", 10 ) / 10f, 0, 1 )),
 							("Everywhere", (pflags & 1) != 0), ("StartSilent", (pflags & 16) != 0), ("Once", (pflags & 32) != 0) );
 						break;
@@ -589,7 +589,7 @@ static class Baker
 						// a player's video setting (mat_colorcorrection) in Source, and not showing in the GMod these maps are compared with
 						if ( !opt.ColorCorrection ) w( $"  color_correction {K( "filename" )} left out (--color-correction applies it)" );
 						else if ( ColorTable( scan, bsp.Name, K( "filename" ), assets ) is { } ccTable )
-							comp = Component( "GmdColorCorrection", ("TargetName", K( "targetname" ) ?? ""), ("TablePath", ccTable),
+							comp = Component( "MpPrtColorCorrection", ("TargetName", K( "targetname" ) ?? ""), ("TablePath", ccTable),
 								("MinFalloff", PN( "minfalloff", -1 )), ("MaxFalloff", PN( "maxfalloff", -1 )), ("MaxWeight", Math.Clamp( PN( "maxweight", 1 ), 0, 1 )),
 								("FadeIn", PN( "fadeinduration", 0 )), ("FadeOut", PN( "fadeoutduration", 0 )), ("StartDisabled", PN( "StartDisabled", 0 ) != 0) );
 						else w( $"  color_correction: no lookup table at {K( "filename" )}" );
@@ -598,7 +598,7 @@ static class Baker
 					case "env_fade":
 					{
 						var fc = ParseVec( K( "rendercolor" ) ?? "0 0 0" ) / 255f;
-						comp = Component( "GmdFade", ("TargetName", K( "targetname" ) ?? ""),
+						comp = Component( "MpPrtFade", ("TargetName", K( "targetname" ) ?? ""),
 							("FadeColor", $"{F( fc.X )},{F( fc.Y )},{F( fc.Z )},{F( Math.Clamp( PN( "renderamt", 255 ) / 255f, 0, 1 ) )}"),
 							("Duration", PN( "duration", 2 )), ("HoldTime", PN( "holdtime", 0 )),
 							("FadeFrom", (pflags & 1) != 0), ("StayOut", (pflags & 8) != 0) );
@@ -612,7 +612,7 @@ static class Baker
 							cases.Add( K( $"Case{ci:00}" ) ?? "" );
 							outs.Add( Outputs( e, $"OnCase{ci:00}" ) );
 						}
-						comp = Component( "GmdCase", ("TargetName", K( "targetname" ) ?? ""),
+						comp = Component( "MpPrtCase", ("TargetName", K( "targetname" ) ?? ""),
 							("Cases", string.Join( "\u001f", cases )), ("CaseOutputs", string.Join( "\u001e", outs )),
 							("OnDefault", Outputs( e, "OnDefault" )) );
 						break;
@@ -655,7 +655,7 @@ static class Baker
 					foreach ( var left in fx.LeftOut ) if ( left != "child systems" ) effectNotes.Add( $"particle system '{part.Name}': '{left}' left out" );
 				}
 				if ( made == 0 ) { skipped[cls] = skipped.GetValueOrDefault( cls ) + 1; continue; }
-				AddComponent( pgo, Component( "GmdParticles", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", startActive), ("DrawDistance", drawDist) ) );
+				AddComponent( pgo, Component( "MpPrtParticles", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", startActive), ("DrawDistance", drawDist) ) );
 				AddChild( effectsGo, pgo );
 				particleCount++;
 				continue;
@@ -665,7 +665,7 @@ static class Baker
 				// what sways in it: the ropes. The falling snow keeps its own course, as in Source
 				float WN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
 				var wgo = GameObject( name, origin, Quaternion.Identity );
-				AddComponent( wgo, Component( "GmdWind", ("MinWind", WN( "minwind", 20 )), ("MaxWind", WN( "maxwind", 50 )), ("MinGust", WN( "mingust", 100 )), ("MaxGust", WN( "maxgust", 250 )),
+				AddComponent( wgo, Component( "MpPrtWind", ("MinWind", WN( "minwind", 20 )), ("MaxWind", WN( "maxwind", 50 )), ("MinGust", WN( "mingust", 100 )), ("MaxGust", WN( "maxgust", 250 )),
 					("MinGustDelay", WN( "mingustdelay", 10 )), ("MaxGustDelay", WN( "maxgustdelay", 20 )), ("GustDuration", WN( "gustduration", 5 )), ("GustDirChange", WN( "gustdirchange", 20 )), ("Yaw", ang.Y) ) );
 				AddChild( effectsGo, wgo );
 				continue;
@@ -694,7 +694,7 @@ static class Baker
 					var sgo = GameObject( name, origin, Quaternion.Identity );
 					AddComponent( sgo, Component( "Sandbox.SpriteRenderer", ("Sprite", SpriteJson( stex.Png )), ("Size", "1,1"), ("Color", "0,0,0,1"), ("Additive", true), ("Billboard", "Always"),
 						("Lighting", false), ("Shadows", false), ("Opaque", false), ("FogStrength", 0) ) );
-					AddComponent( sgo, Component( "GmdSun", ("TargetName", K( "targetname" ) ?? ""), ("Direction", $"{F( toSun.X )},{F( toSun.Y )},{F( toSun.Z )}"), ("Size", size),
+					AddComponent( sgo, Component( "MpPrtSun", ("TargetName", K( "targetname" ) ?? ""), ("Direction", $"{F( toSun.X )},{F( toSun.Y )},{F( toSun.Z )}"), ("Size", size),
 						("GlowColor", $"{F( col.X / top )},{F( col.Y / top )},{F( col.Z / top )},1"), ("StartOn", true) ) );
 					AddChild( effectsGo, sgo );
 					sunMade++;
@@ -802,7 +802,7 @@ static class Baker
 				if ( made )
 				{
 					if ( tname.Length > 0 || !startOn )
-						AddComponent( rgo, Component( "GmdRenderToggle", ("TargetName", tname), ("StartOn", startOn) ) );
+						AddComponent( rgo, Component( "MpPrtRenderToggle", ("TargetName", tname), ("StartOn", startOn) ) );
 					AddChild( entGo, rgo );
 					if ( K( "parentname" ) is { Length: > 0 } spp ) parented.Add( (rgo, spp, origin) );
 				}
@@ -830,7 +830,7 @@ static class Baker
 					.Select( x => ParseVec( x["origin"][0] ) )
 					.Where( d => Vector3.Distance( d, top ) < 160 || Vector3.Distance( d, bottom ) < 160 )
 					.Select( d => $"{F( d.X )},{F( d.Y )},{F( d.Z )}" ).ToList();
-				AddComponent( lgo, Component( "GmdLadder", ("Top", $"{F( top.X )},{F( top.Y )},{F( top.Z )}"), ("Bottom", $"{F( bottom.X )},{F( bottom.Y )},{F( bottom.Z )}"),
+				AddComponent( lgo, Component( "MpPrtLadder", ("Top", $"{F( top.X )},{F( top.Y )},{F( top.Z )}"), ("Bottom", $"{F( bottom.X )},{F( bottom.Y )},{F( bottom.Z )}"),
 					("Dismounts", string.Join( ";", dismounts )) ) );
 				AddChild( entGo, lgo );
 				// the way up for NPCs: from the ladder's foot, level with where they get on, to where they get off at the top
@@ -859,7 +859,7 @@ static class Baker
 				var fogOn = K( "fogenable" ) == "1";
 				var startsOn = e == defaultFog && fogOn && !fogDone;
 				if ( startsOn ) fogDone = true;
-				AddComponent( go, Component( "GmdFog", ("TargetName", K( "targetname" ) ?? ""), ("FogOn", fogOn) ) );
+				AddComponent( go, Component( "MpPrtFog", ("TargetName", K( "targetname" ) ?? ""), ("FogOn", fogOn) ) );
 				var fogComp = Component( "Sandbox.Fog",
 					("FogEnabled", true), ("DistanceEnabled", true), ("Mode", "Distance"), ("DistanceMetric", "ViewDepth"),
 					("DistanceRange", $"{F( fStart )},{F( fEnd )}"), ("StartDistance", fStart), ("FalloffExponent", 1),
@@ -896,7 +896,7 @@ static class Baker
 					var pm = world.Models[mi]; var pmin = pm.Mins; var pmax = pm.Maxs;
 					if ( IsCentered( world, mi ) ) { pmin += origin; pmax += origin; }
 					var sgo = GameObject( name, (pmin + pmax) / 2, Quaternion.Identity );
-					AddComponent( sgo, Component( "GmdSnowfall", ("Mins", V3( pmin )), ("Maxs", V3( pmax )) ) );
+					AddComponent( sgo, Component( "MpPrtSnowfall", ("Mins", V3( pmin )), ("Maxs", V3( pmax )) ) );
 					var flakes = GameObject( "snow", Vector3.Zero, Quaternion.Identity );
 					JsonNode Between( string a, string b ) => new JsonObject { ["Type"] = "Range", ["Evaluation"] = "Seed", ["Constants"] = $"{a},{b},0,0" };
 					AddComponent( flakes, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", 500), ("Lifetime", 10),
@@ -921,7 +921,7 @@ static class Baker
 					var tmin = tm.Mins; var tmax = tm.Maxs;
 					if ( IsCentered( world, mi ) ) { tmin += origin; tmax += origin; }
 					var tgo = GameObject( name, (tmin + tmax) / 2, Quaternion.Identity );
-					AddComponent( tgo, Component( "GmdTrigger",
+					AddComponent( tgo, Component( "MpPrtTrigger",
 						("TargetName", K( "targetname" ) ?? ""),
 						("Extents", V3( (tmax - tmin) / 2 )),
 						("Shape", TriggerShape( world, mi )),
@@ -978,7 +978,7 @@ static class Baker
 					}
 					// s&box draws a lightmapped mesh as static (MeshComponent: IsStatic when it has lightmap textures), so it
 					// wouldn't follow a moving door: what moves is lit by GMod's ambient probes instead
-					var moves = rides || behaviour?["__type"]?.GetValue<string>() is "GmdMover" or "GmdDoorRotating" or "GmdButton" or "GmdAnimProp" or "GmdTrain";
+					var moves = rides || behaviour?["__type"]?.GetValue<string>() is "MpPrtMover" or "MpPrtDoorRotating" or "MpPrtButton" or "MpPrtAnimProp" or "MpPrtTrain";
 					var vis = BrushObject( "faces", fpolys, mats, false, relativeTo: Vector3.Zero, isStatic: behaviour is null && !rides, lightmapScale: moves ? 0 : 1, separate: true, noCollision: true );
 					if ( moves && fpolys.Count > 0 )
 					{
@@ -987,7 +987,7 @@ static class Baker
 					}
 					if ( vis is not null ) AddChild( go, vis );
 				}
-				if ( behaviour?["__type"]?.GetValue<string>() is "GmdMover" or "GmdDoorRotating" or "GmdTrain" )
+				if ( behaviour?["__type"]?.GetValue<string>() is "MpPrtMover" or "MpPrtDoorRotating" or "MpPrtTrain" )
 				{
 					var mm = world.Models[mi];
 					var off = origin != Vector3.Zero && IsCentered( world, mi ) ? origin : Vector3.Zero;
@@ -1001,17 +1001,17 @@ static class Baker
 					if ( nonSolid && faceLit ) continue;
 					var child = BrushObject( $"brush_{bi}", polys, mats, false, relativeTo: Vector3.Zero, isStatic: behaviour is null && !rides, collisionOnly: faceLit, noCollision: nonSolid );
 					if ( child is null ) continue;
-					if ( behaviour is not null ) AddComponent( child, Component( "GmdPressRelay" ) );
+					if ( behaviour is not null ) AddComponent( child, Component( "MpPrtPressRelay" ) );
 					AddChild( go, child );
 				}
 				if ( ((JsonArray)go["Children"]!).Count == 0 ) continue;
 				if ( RenderColor( K ) is { } brushTint ) TintMeshes( go, brushTint );
 				// func_brush and friends: switched on and off by outputs (walls, force fields, hangar doors)
 				if ( behaviour is null && cls is "func_brush" or "func_wall_toggle" or "func_illusionary" && (K( "targetname" ) is { Length: > 0 } || K( "StartDisabled" ) == "1") )
-					behaviour = Component( "GmdBrush", ("TargetName", K( "targetname" ) ?? ""), ("StartDisabled", K( "StartDisabled" ) == "1" || (cls == "func_wall_toggle" && ((int.TryParse( K( "spawnflags" ), out var wtf ) ? wtf : 0) & 1) != 0)) );
+					behaviour = Component( "MpPrtBrush", ("TargetName", K( "targetname" ) ?? ""), ("StartDisabled", K( "StartDisabled" ) == "1" || (cls == "func_wall_toggle" && ((int.TryParse( K( "spawnflags" ), out var wtf ) ? wtf : 0) & 1) != 0)) );
 				if ( behaviour is not null ) { AddComponent( go, behaviour ); behaviours++; }
 				if ( K( "targetname" ) is { Length: > 0 } fwName && fadeWindows.TryGetValue( fwName, out var fw ) )
-					AddComponent( go, Component( "GmdFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit) ) );
+					AddComponent( go, Component( "MpPrtFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit) ) );
 				if ( K( "targetname" ) is { Length: > 0 } fadeName && fadeWindows.ContainsKey( fadeName ) ) fading.Add( go );
 				if ( K( "parentname" ) is { Length: > 0 } parent ) parented.Add( (go, parent, origin) );
 				if ( K( "targetname" ) is { Length: > 0 } tname2 ) named[tname2] = (go, origin);
@@ -1055,15 +1055,15 @@ static class Baker
 				if ( solid ) AddComponent( go, Component( "Sandbox.ModelCollider", ("Model", vmdl), ("Static", !physics && cls != "prop_door_rotating" && !Rides( K( "parentname" ) )), ("IsTrigger", false) ) );
 				if ( physics ) AddComponent( go, Component( "Sandbox.Rigidbody", ("Gravity", true), ("MotionEnabled", true), ("StartAsleep", true) ) );
 				if ( cls != "prop_door_rotating" && K( "targetname" ) is { Length: > 0 } propTn )
-					AddComponent( go, Component( "GmdBrush", ("TargetName", propTn), ("StartDisabled", K( "StartDisabled" ) == "1") ) );
+					AddComponent( go, Component( "MpPrtBrush", ("TargetName", propTn), ("StartDisabled", K( "StartDisabled" ) == "1") ) );
 				if ( cls == "prop_door_rotating" )
 				{
 					float N( string key, float def ) => float.TryParse( K( key ), Inv, out var f ) ? f : def;
 					var flags = (int)N( "spawnflags", 0 );
 					var doorSounds = sounds.DoorSounds( Paths.Norm( mdlName ), skinNo, K );
-					// NPCs open these themselves, so their paths lead through them (GmdNavigation)
+					// NPCs open these themselves, so their paths lead through them (MpPrtNavigation)
 					if ( (flags & 2048) == 0 ) go["Tags"] = "nonav";
-					AddComponent( go, Component( "GmdDoorRotating",
+					AddComponent( go, Component( "MpPrtDoorRotating",
 						("TargetName", K( "targetname" ) ?? ""),
 						("Distance", N( "distance", 90 )),
 						("Speed", N( "speed", 100 )),
@@ -1105,7 +1105,7 @@ static class Baker
 		{
 			if ( g["Components"] is JsonArray cs )
 				foreach ( var c in cs.OfType<JsonObject>() )
-					if ( c["__type"]?.GetValue<string>() is { } ty && ty.StartsWith( "Gmd" ) && c["TargetName"]?.GetValue<string>() is { Length: > 0 } ctn && userOuts.TryGetValue( ctn, out var uo ) )
+					if ( c["__type"]?.GetValue<string>() is { } ty && ty.StartsWith( "MpPrt" ) && c["TargetName"]?.GetValue<string>() is { Length: > 0 } ctn && userOuts.TryGetValue( ctn, out var uo ) )
 						for ( var u = 0; u < 4; u++ ) c[$"OnUser{u + 1}"] = uo[u];
 			if ( g["Children"] is JsonArray ks ) foreach ( var k in ks.OfType<JsonObject>() ) AddUser( k );
 		}
@@ -1140,7 +1140,7 @@ static class Baker
 					var sf = src.TryGetValue( "spawnflags", out var sfv ) && int.TryParse( sfv[0], out var sfi ) ? sfi : 0;
 					go["Name"] = $"{src["classname"][0]} ({src["targetname"][0]})";
 					var startOn = (sf & 1) == 0;
-					AddComponent( go, Component( "GmdLight", ("TargetName", src["targetname"][0]), ("StartOn", startOn) ) );
+					AddComponent( go, Component( "MpPrtLight", ("TargetName", src["targetname"][0]), ("StartOn", startOn) ) );
 					AddChild( lightsGo, go );
 					switched++;
 					if ( startOn && lightmapMeshes is not null && gmLight is { HasData: true } )
@@ -1290,7 +1290,7 @@ static class Baker
 				("Texturing", new JsonObject { ["Texture"] = TextureJson( rtex.Png ), ["Material"] = null, ["WorldSpace"] = true, ["UnitsPerTexture"] = MathF.Max( 1, rtex.Length * MathF.Max( rope.TextureScale, 0.01f ) / 4 ),
 					["Scale"] = 1, ["Offset"] = 0, ["Scroll"] = 0, ["FilterMode"] = "Bilinear", ["TextureAddressMode"] = "Wrap", ["Clamp"] = false }) ) );
 			// two-node ropes are pulled straight and can't sway
-			if ( !rope.NoWind && pts.Count > 2 && !InSky( rope.Start ) ) AddComponent( line, Component( "GmdRope", ("Slack", rope.Slack), ("Dangling", rope.Dangling) ) );
+			if ( !rope.NoWind && pts.Count > 2 && !InSky( rope.Start ) ) AddComponent( line, Component( "MpPrtRope", ("Slack", rope.Slack), ("Dangling", rope.Dangling) ) );
 			AddChild( InSky( rope.Start ) ? sky3d : ropesGo, line );
 		}
 		// entities and lights in the skybox's room (its props, sprites, trains) are part of the skybox: scaled up with it
@@ -1471,7 +1471,7 @@ static class Baker
 				}
 				var vGo = GameObject( $"{vname}_{vi}", vc, Quaternion.Identity );
 				AddComponent( vGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( vmin ), ["Maxs"] = V3( vmax ) }), ("Priority", 10) ) );
-				AddComponent( vGo, Component( "GmdAmbientProbes", ("Cube", string.Join( ",", cube.SelectMany( c => new[] { c.X, c.Y, c.Z } ).Select( F ) )) ) );
+				AddComponent( vGo, Component( "MpPrtAmbientProbes", ("Cube", string.Join( ",", cube.SelectMany( c => new[] { c.X, c.Y, c.Z } ).Select( F ) )) ) );
 				AddChild( probesGo, vGo );
 			}
 			if ( sameCentre > 0 ) w( $"  {sameCentre} moving objects share a prop's exact centre and take its light" );
@@ -1501,7 +1501,7 @@ static class Baker
 					var bc = (b.Mins + b.Maxs) / 2;
 					var bGo = GameObject( $"ambient_{bi++}", bc, Quaternion.Identity );
 					AddComponent( bGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( b.Mins - bc ), ["Maxs"] = V3( b.Maxs - bc ) }), ("Priority", b.N < 16 ? 5 : 1) ) );
-					AddComponent( bGo, Component( "GmdAmbientProbes", ("DataPath", ambRel), ("Stamp", ambStamp), ("Cells", b.N), ("Offset", b.Offset) ) );
+					AddComponent( bGo, Component( "MpPrtAmbientProbes", ("DataPath", ambRel), ("Stamp", ambStamp), ("Cells", b.N), ("Offset", b.Offset) ) );
 					AddChild( probesGo, bGo );
 				}
 			}
@@ -1523,14 +1523,14 @@ static class Baker
 				if ( !int.TryParse( KV( "portalnumber" ), out var key ) ) continue;
 				var window = cls == "func_areaportalwindow";
 				var pgo = GameObject( $"{cls} ({KV( "targetname" ) ?? key.ToString()})", Vector3.Zero, Quaternion.Identity );
-				AddComponent( pgo, Component( "GmdAreaPortal", ("TargetName", KV( "targetname" ) ?? ""), ("PortalKey", key), ("Door", window ? "" : KV( "target" ) ?? ""),
+				AddComponent( pgo, Component( "MpPrtAreaPortal", ("TargetName", KV( "targetname" ) ?? ""), ("PortalKey", key), ("Door", window ? "" : KV( "target" ) ?? ""),
 					("StartOpen", window || KV( "StartOpen" ) != "0"),
 					("FadeDist", window && float.TryParse( KV( "FadeDist" ), Inv, out var fd ) ? fd : 0f) ) );
 				AddChild( entGo, pgo );
 				portalCount++;
 			}
 			var visGo = GameObject( "Map Visibility", Vector3.Zero, Quaternion.Identity );
-			AddComponent( visGo, Component( "GmdVisibility", ("DataPath", visRel) ) );
+			AddComponent( visGo, Component( "MpPrtVisibility", ("DataPath", visRel) ) );
 			roots.Add( (JsonNode)visGo );
 			w( $"  visibility: {portalCount} areaportals, entities drawn only where their area connects (Source's rule)" );
 		}
@@ -1541,7 +1541,7 @@ static class Baker
 		if ( npcNodes > 0 )
 		{
 			var navGo = GameObject( "Navigation", Vector3.Zero, Quaternion.Identity );
-			AddComponent( navGo, Component( "GmdNavigation" ) );
+			AddComponent( navGo, Component( "MpPrtNavigation" ) );
 			foreach ( var (foot, ladderTop) in ladderWays )
 			{
 				var link = GameObject( "ladder", Vector3.Zero, Quaternion.Identity );
@@ -1561,7 +1561,7 @@ static class Baker
 		{
 			// tells MapPorter where s&box put each mesh in the lightmap, once the map is opened in the editor
 			var lmProbe = GameObject( "MapPorter Lightmap Layout", Vector3.Zero, Quaternion.Identity );
-			AddComponent( lmProbe, Component( "GmdLightmapProbe", ("MapName", bsp.Name) ) );
+			AddComponent( lmProbe, Component( "MpPrtLightmapProbe", ("MapName", bsp.Name) ) );
 			roots.Add( (JsonNode)lmProbe );
 		}
 
@@ -1645,7 +1645,7 @@ static class Baker
 				LightmapWriter.Write( gmLight, skyMeshes, skySettings, projectRoot, skyName3d, w, skyUvs, 2048, bsp.Name );
 				skyScene!["SceneProperties"]!["Lightmap"] = skySettings;
 				var skyProbe = GameObject( "MapPorter Lightmap Layout", Vector3.Zero, Quaternion.Identity );
-				AddComponent( skyProbe, Component( "GmdLightmapProbe", ("MapName", skyName3d) ) );
+				AddComponent( skyProbe, Component( "MpPrtLightmapProbe", ("MapName", skyName3d) ) );
 				((JsonArray)skyScene["GameObjects"]!).Add( (JsonNode)skyProbe );
 			}
 		}
@@ -1740,7 +1740,7 @@ static class Baker
 		return $"{F( r / 255 )},{F( g / 255 )},{F( b / 255 )},{F( a / 255 )}";
 	}
 
-	/// <summary>Gives every drawn mesh of a fading brush a copy in see-through materials, which GmdFadeBrush shows while the
+	/// <summary>Gives every drawn mesh of a fading brush a copy in see-through materials, which MpPrtFadeBrush shows while the
 	/// brush is part faded. Solid materials can't blend, and see-through ones sort badly when the brush is fully solid.</summary>
 	static void AddBlendCopies( JsonObject go, MaterialConverter mats )
 	{
@@ -1808,7 +1808,7 @@ static class Baker
 				var ext = size / 2 + new Vector3( 48 );
 				var openStart = sounds.Get( door ? K( "noise1" ) : K( "startsound" ) );
 				var openStop = sounds.Get( door ? K( "noise2" ) : K( "stopsound" ) );
-				return Component( "GmdMover",
+				return Component( "MpPrtMover",
 					("TargetName", target),
 					("MoveDirection", V3( dir )),
 					("Distance", MathF.Max( 0, dist )),
@@ -1835,7 +1835,7 @@ static class Baker
 			{
 				var dist = N( "distance", 90 );
 				if ( (flags & 2) != 0 ) dist = -dist;
-				return Component( "GmdDoorRotating",
+				return Component( "MpPrtDoorRotating",
 					("TargetName", target),
 					("Distance", dist),
 					("StartOpen", N( "spawnpos", 0 ) > 0),
@@ -1854,7 +1854,7 @@ static class Baker
 			case "func_tanktrain":
 			case "func_tracktrain":
 				// moves along its path_track chain; "startspeed" is its top speed, "speed" the speed it starts with
-				return Component( "GmdTrain",
+				return Component( "MpPrtTrain",
 					("TargetName", target),
 					("FirstPath", K( "target" ) ?? ""),
 					("MaxSpeed", MathF.Abs( N( "startspeed", 100 ) )),
@@ -1866,7 +1866,7 @@ static class Baker
 					("MoveSound", sounds.Get( K( "MoveSound" ) )),
 					("StopSound", sounds.Get( K( "StopSound" ) )) );
 			case "func_button":
-				return Component( "GmdButton",
+				return Component( "MpPrtButton",
 					("TargetName", target),
 					("OnPressed", Outputs( e, "OnPressed" )),
 					("Wait", N( "wait", 1 )),
@@ -1904,7 +1904,7 @@ static class Baker
 
 	static void WriteRuntimeCode( string projectRoot, Action<string> w )
 	{
-		foreach ( var name in new[] { "GmdEntities.csx", "GmdEffects.csx", "GmdNavigation.csx", "GmdLightmapProbe.csx", "GmdAmbientProbes.csx", "GmdColorCorrection.csx", "mapporter_color_correction.shader" } )
+		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader" } )
 		{
 			using var res = typeof( Baker ).Assembly.GetManifestResourceStream( name );
 			if ( res is null ) continue;
@@ -1919,16 +1919,16 @@ static class Baker
 		}
 	}
 
-	/// <summary>Before v131 the runtime components were called MapEntity, MapButton and so on. A scene stores a component by its
+	/// <summary>Before v132 the runtime components were called MapEntity, MapButton and so on (GmdEntity in v131). A scene stores a component by its
 	/// short name, so a gamemode with a class of the same name could take its place. The old scripts go once no scene uses them.</summary>
 	static void RetireOldScripts( string assets, Action<string> w )
 	{
 		var folder = Path.Combine( assets, "scripts", "mapporter" );
 		if ( !Directory.Exists( folder ) ) return;
 		var old = Directory.GetFiles( folder ).Where( f => System.Text.RegularExpressions.Regex.IsMatch( Path.GetFileName( f ),
-			@"^Map(Entities|Effects|Navigation|LightmapProbe|AmbientProbes|ColorCorrection|Lighting)\.csx", System.Text.RegularExpressions.RegexOptions.IgnoreCase ) ).ToList();
+			@"^(Map|Gmd)(Entities|Effects|Navigation|LightmapProbe|AmbientProbes|ColorCorrection|Lighting)\.csx", System.Text.RegularExpressions.RegexOptions.IgnoreCase ) ).ToList();
 		if ( old.Count == 0 ) return;
-		var uses = new System.Text.RegularExpressions.Regex( "\"__type\":\\s*\"Map[A-Z]" );
+		var uses = new System.Text.RegularExpressions.Regex( "\"__type\":\\s*\"(Map|Gmd)[A-Z]" );
 		var scenes = Directory.EnumerateFiles( assets, "*", SearchOption.AllDirectories )
 			.Where( f => f.EndsWith( ".scene", StringComparison.OrdinalIgnoreCase ) || f.EndsWith( ".prefab", StringComparison.OrdinalIgnoreCase ) )
 			.Where( f => uses.IsMatch( File.ReadAllText( f ) ) ).Select( f => Path.GetRelativePath( assets, f ) ).ToList();
@@ -2128,7 +2128,7 @@ static class Baker
 		return go;
 	}
 
-	/// <summary>A prop_dynamic that plays its model's animations: one child per moving part, posed by GmdAnimProp.</summary>
+	/// <summary>A prop_dynamic that plays its model's animations: one child per moving part, posed by MpPrtAnimProp.</summary>
 	static JsonObject AnimatedProp( string name, Vector3 origin, Quaternion rot, AnimatedModel am, string defaultAnim, bool solid, string targetName, string onDone, Func<string, Vector3?, string?> envGroup )
 	{
 		var go = GameObject( name, origin, rot );
@@ -2174,7 +2174,7 @@ static class Baker
 					foreach ( var x in new[] { pp.X, pp.Y, pp.Z, rr.X, rr.Y, rr.Z, rr.W } ) { if ( !first ) sb.Append( ',' ); sb.Append( R( x ) ); first = false; }
 				}
 		}
-		AddComponent( go, Component( "GmdAnimProp",
+		AddComponent( go, Component( "MpPrtAnimProp",
 			("TargetName", targetName),
 			("Parents", string.Join( ",", am.Parents )),
 			("Animations", sb.ToString()),
@@ -2184,7 +2184,7 @@ static class Baker
 	}
 
 	/// <summary>A color_correction's lookup table (32x32x32 RGB bytes, red fastest, whatever the file is called) as the
-	/// 1024x32 strip GmdColorGrade draws with; its asset path, or null when the file isn't one.</summary>
+	/// 1024x32 strip MpPrtColorGrade draws with; its asset path, or null when the file isn't one.</summary>
 	static string? ColorTable( ScanResult scan, string map, string? file, string assets )
 	{
 		if ( file is not { Length: > 0 } ) return null;
@@ -2233,7 +2233,7 @@ static class Baker
 		AddComponent( go, Component( "Sandbox.Tonemapping", ("__version", 3), ("Mode", "Linear"), ("ExposureMethod", "RGB"), ("AutoExposureEnabled", hdr),
 			("MinimumExposure", min), ("MaximumExposure", max), ("ExposureCompensation", 0), ("Rate", 1) ) );
 		if ( !hdr ) AddComponent( go, Component( "Sandbox.Bloom", ("__version", 1), ("Strength", 0) ) );
-		if ( colorCorrection ) AddComponent( go, Component( "GmdColorGrade" ) );
+		if ( colorCorrection ) AddComponent( go, Component( "MpPrtColorGrade" ) );
 		return go;
 	}
 

@@ -117,7 +117,7 @@ static class Baker
 		var mats = new MaterialConverter( scan, assets, w ) { FlipNormalGreen = opt.FlipNormalGreen };
 		// the map's env_cubemaps (vbsp packs them as materials/maps/<map>/c<x>_<y>_<z>.vtf): what shiny surfaces reflect,
 		// folded into those materials' colour. Brushes name theirs; a model reflects the one nearest it
-		var cubemaps = new List<(Vector3 Pos, Vector3 Avg, Vector3[]? Sides, int Area)>();
+		var cubemaps = new List<(Vector3 Pos, Vector3 Avg, Vector3[]? Sides, int Area, Vector3 Squares)>();
 		{
 			using var pak = bsp.Pak();
 			var envSum = Vector3.Zero; var envN = 0;
@@ -131,10 +131,10 @@ static class Baker
 					var cubeData = ms.ToArray();
 					if ( Vtf.CubeAverage( cubeData ) is not { } avg ) continue;
 					var pos = new Vector3( int.Parse( cm.Groups[1].Value ), int.Parse( cm.Groups[2].Value ), int.Parse( cm.Groups[3].Value ) );
-					cubemaps.Add( (pos, avg, Vtf.CubeSides( cubeData ), world.AreaAt( pos )) );
+					cubemaps.Add( (pos, avg, Vtf.CubeSides( cubeData ), world.AreaAt( pos ), Vtf.CubeSquares( cubeData )) );
 					envSum += avg; envN++;
 				}
-			if ( envN > 0 ) { mats.EnvAverage = envSum / envN; w( $"  cubemaps: {envN}, average {mats.EnvAverage.X:0.###} {mats.EnvAverage.Y:0.###} {mats.EnvAverage.Z:0.###} (folded into shiny materials)" ); }
+			if ( envN > 0 ) { mats.EnvAverage = envSum / envN; mats.EnvSquares = cubemaps.Aggregate( Vector3.Zero, ( t, c ) => t + c.Avg * c.Avg * c.Squares ) / envN / Vector3.Max( mats.EnvAverage * mats.EnvAverage, new Vector3( 1e-6f ) ); w( $"  cubemaps: {envN}, average {mats.EnvAverage.X:0.###} {mats.EnvAverage.Y:0.###} {mats.EnvAverage.Z:0.###} (folded into shiny materials)" ); }
 		}
 		var models = new ModelConverter( scan, assets, mats, w );
 		var envGroups = new Dictionary<string, Dictionary<string, List<(string From, string To)>>>( StringComparer.Ordinal );
@@ -163,7 +163,7 @@ static class Baker
 			var name = "cm_" + key;
 			if ( !envGroups.TryGetValue( vmdl, out var g ) ) envGroups[vmdl] = g = new( StringComparer.Ordinal );
 			if ( Environment.GetEnvironmentVariable( "MP_LIGHTORIGIN" ) is not null && facing is not null ) w( $"    {Path.GetFileName( vmdl )} at {at} facing {facing} reflects the cubemap at {cubemaps[best].Pos}: {key}" );
-			if ( !g.ContainsKey( name ) ) g[name] = mm.Select( m => (m.Vmat, mats.GetWithEnv( m.Source, q, key )) ).ToList();
+			if ( !g.ContainsKey( name ) ) g[name] = mm.Select( m => (m.Vmat, mats.GetWithEnv( m.Source, q, key, cubemaps[best].Squares )) ).ToList();
 			return name;
 		}
 		// what a flat surface facing n shows of a cubemap, seen from all around: the side in front fills 55% of its view, the
@@ -431,8 +431,8 @@ static class Baker
 			if ( e0.TryGetValue( "targetname", out var lon ) && lon.Count > 0 && lon[0].Length > 0 && e0.TryGetValue( "origin", out var loo ) && loo.Count > 0 )
 				originOfName.TryAdd( lon[0], ParseVec( loo[0] ) );
 		// func_areaportalwindow: its target brush stands in for what's behind the window, and is only drawn from far away
-		var fading = new List<(JsonObject Go, Vector3 Mins, Vector3 Maxs)>();
-		var glassy = new List<(JsonObject Go, Vector3 Mins, Vector3 Maxs)>();
+		var fading = new List<(JsonObject Go, Vector3 Mins, Vector3 Maxs, string Name)>();
+		var glassy = new List<(JsonObject Go, Vector3 Mins, Vector3 Maxs, List<Poly> Faces)>();
 		var fadeWindows = new Dictionary<string, (float Start, float End, float Limit)>( StringComparer.OrdinalIgnoreCase );
 		foreach ( var e0 in ents )
 			if ( e0.TryGetValue( "classname", out var fc ) && fc.Count > 0 && fc[0] == "func_areaportalwindow" && e0.TryGetValue( "target", out var ft ) && ft.Count > 0 )
@@ -1014,6 +1014,7 @@ static class Baker
 				var shift = origin != Vector3.Zero && world.Models[mi].Origin == Vector3.Zero && !IsCentered( world, mi );
 				// with GMod's lighting: draw the model's compiled faces, which carry its baked lightmap, and keep the brushes for collision
 				var faceLit = lightmapMeshes is not null;
+				List<Poly>? drawnFaces = null;
 				// its render mode and amount make it part transparent
 				var blends = K( "rendermode" ) is { } blendMode && blendMode != "0" && float.TryParse( K( "renderamt" ), Inv, out var blendAmt ) && blendAmt < 255;
 				if ( faceLit )
@@ -1044,7 +1045,7 @@ static class Baker
 						var fp = fpolys.SelectMany( q => q.Points ).ToList();
 						moverCentres.Add( origin + (fp.Aggregate( Vector3.Min ) + fp.Aggregate( Vector3.Max )) / 2 );
 					}
-					if ( vis is not null ) AddChild( go, vis );
+					if ( vis is not null ) { AddChild( go, vis ); drawnFaces = fpolys; }
 				}
 				if ( behaviour?["__type"]?.GetValue<string>() is "MpPrtMover" or "MpPrtDoorRotating" or "MpPrtTrain" )
 				{
@@ -1069,12 +1070,16 @@ static class Baker
 				if ( behaviour is null && cls is "func_brush" or "func_wall_toggle" or "func_illusionary" && (K( "targetname" ) is { Length: > 0 } || K( "StartDisabled" ) == "1") )
 					behaviour = Component( "MpPrtBrush", ("TargetName", K( "targetname" ) ?? ""), ("StartDisabled", K( "StartDisabled" ) == "1" || (cls == "func_wall_toggle" && ((int.TryParse( K( "spawnflags" ), out var wtf ) ? wtf : 0) & 1) != 0)) );
 				if ( behaviour is not null ) { AddComponent( go, behaviour ); behaviours++; }
-				if ( K( "targetname" ) is { Length: > 0 } fwName && fadeWindows.TryGetValue( fwName, out var fw ) )
-					AddComponent( go, Component( "MpPrtFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit), ("TargetName", fwName) ) );
 				var stands = origin != Vector3.Zero && IsCentered( world, mi ) ? origin : Vector3.Zero;
-				if ( K( "targetname" ) is { Length: > 0 } fadeName && fadeWindows.ContainsKey( fadeName ) ) fading.Add( (go, world.Models[mi].Mins + stands, world.Models[mi].Maxs + stands) );
-				else if ( behaviour?["__type"]?.GetValue<string>() is null or "MpPrtBrush" && K( "parentname" ) is not { Length: > 0 } )
-					glassy.Add( (go, world.Models[mi].Mins + stands, world.Models[mi].Maxs + stands) );
+				Vector3 boxMins = world.Models[mi].Mins + stands, boxMaxs = world.Models[mi].Maxs + stands;
+				if ( K( "targetname" ) is { Length: > 0 } fwName && fadeWindows.TryGetValue( fwName, out var fw ) )
+				{
+					AddComponent( go, Component( "MpPrtFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit), ("TargetName", fwName),
+						("BoxMins", V3( boxMins - origin )), ("BoxMaxs", V3( boxMaxs - origin ))) );
+					fading.Add( (go, boxMins, boxMaxs, fwName) );
+				}
+				else if ( drawnFaces is not null && behaviour?["__type"]?.GetValue<string>() is null or "MpPrtBrush" && K( "parentname" ) is not { Length: > 0 } )
+					glassy.Add( (go, boxMins, boxMaxs, drawnFaces!) );
 				if ( K( "parentname" ) is { Length: > 0 } parent ) parented.Add( (go, parent, origin) );
 				if ( K( "targetname" ) is { Length: > 0 } tname2 ) named[tname2] = (go, origin);
 				AddChild( entGo, go );
@@ -1463,6 +1468,7 @@ static class Baker
 			// light would replace the room's on the door in it, a lift shaft's on the lift.
 			var sameCentre = 0;
 			var propVols = new List<(string Name, Vector3 Centre, Vector3[] Cube)>();
+			KeepInFront( fading, glassy, mats, gmLight, propVols );
 			var propGrids = new List<AmbientProbes.PropGrid>();
 			for ( var pi = 0; pi < propLight.Count; pi++ ) propVols.Add( ("prop_light", propCentres[pi], propLight[pi].Cube) );
 			if ( propLight.Count > 0 ) w( $"  GMod static prop lighting: {propLight.Count - pieceCount + piecedProps} of {staticProps} props" + (piecedProps > 0 ? $", {piecedProps} big ones in {pieceCount} pieces" : "") );
@@ -1755,7 +1761,6 @@ static class Baker
 		}
 		// after the lightmaps: the copies share their meshes' place in it
 		foreach ( var f in fading ) AddBlendCopies( f.Go, mats );
-		MarkInFront( fading, glassy, mats );
 		if ( skyScene is not null )
 		{
 			var skyScenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + "_skybox.scene" );
@@ -1845,18 +1850,40 @@ static class Baker
 		return $"{F( r / 255 )},{F( g / 255 )},{F( b / 255 )},{F( a / 255 )}";
 	}
 
-	/// <summary>Marks what is see-through right in front of a window's stand-in, such as a force field across a hangar door, so that
-	/// MpPrtFadeBrush can keep it in front while the stand-in fades: s&box draws see-through things in order of the nearest corner
-	/// of their boxes, and a room's box often reaches past the door's.</summary>
-	static void MarkInFront( List<(JsonObject Go, Vector3 Mins, Vector3 Maxs)> fading, List<(JsonObject Go, Vector3 Mins, Vector3 Maxs)> glassy, MaterialConverter mats )
+	/// <summary>What is see-through right in front of a window's stand-in, such as the force field across a hangar door, must be
+	/// drawn after it while the stand-in fades. s&box draws see-through things from far to near by the nearest point of their
+	/// boxes, and a room's box often reaches past the door's. So the door gets a copy whose box goes around both, with a speck at
+	/// either corner, and MpPrtInFront draws that one during the fade. Only for what GMod gives no light: the copy has no place
+	/// in the lightmap, so a tiny black volume keeps it as unlit as the original.</summary>
+	static void KeepInFront( List<(JsonObject Go, Vector3 Mins, Vector3 Maxs, string Name)> fading, List<(JsonObject Go, Vector3 Mins, Vector3 Maxs, List<Poly> Faces)> glassy,
+		MaterialConverter mats, GmodLighting? light, List<(string Name, Vector3 Centre, Vector3[] Cube)> volumes )
 	{
-		foreach ( var (go, mins, maxs) in glassy )
+		const float Near = 64, Past = 16, Speck = 0.5f;
+		foreach ( var (go, mins, maxs, faces) in glassy )
 		{
-			if ( !fading.Any( f => Vector3.Max( mins, f.Mins - new Vector3( 64 ) ) is var lo && Vector3.Min( maxs, f.Maxs + new Vector3( 64 ) ) is var hi && lo.X <= hi.X && lo.Y <= hi.Y && lo.Z <= hi.Z ) ) continue;
-			foreach ( var k in ((JsonArray)go["Children"]!).OfType<JsonObject>() )
-				if ( ((JsonArray)k["Components"]!).OfType<JsonObject>().Any( c => c["__type"]?.GetValue<string>() == "Sandbox.MeshComponent" && c["Collision"]?.GetValue<string>() == "None"
-					&& ((JsonArray)c["Mesh"]!["Materials"]!).All( m => m?.GetValue<string>() is { } v && mats.IsSeeThrough( v ) ) ) )
-					k["Tags"] = "before_standin";
+			var behind = fading.Where( f =>
+			{
+				Vector3 lo = Vector3.Max( mins, f.Mins - new Vector3( Near ) ), hi = Vector3.Min( maxs, f.Maxs + new Vector3( Near ) );
+				return lo.X <= hi.X && lo.Y <= hi.Y && lo.Z <= hi.Z;
+			} ).ToList();
+			if ( behind.Count == 0 || faces.Count == 0 || !faces.All( p => mats.IsSeeThrough( mats.Get( p.Material ) ) && light?.Has( p.LightFace ) != true ) ) continue;
+			Vector3 from = behind.Aggregate( mins, ( v, f ) => Vector3.Min( v, f.Mins ) ) - new Vector3( Past ), to = behind.Aggregate( maxs, ( v, f ) => Vector3.Max( v, f.Maxs ) ) + new Vector3( Past );
+			var at = ParseVec( ((string)go["Position"]!).Replace( ',', ' ' ) );
+			var around = new List<Poly>( faces );
+			foreach ( var (corner, way) in new[] { (from - at, 1f), (to - at, -1f) } )
+				around.Add( new Poly
+				{
+					Points = [corner, corner + new Vector3( Speck * way, 0, 0 ), corner + new Vector3( 0, Speck * way, 0 )], Material = faces[0].Material,
+					UAxis = faces[0].UAxis, VAxis = faces[0].VAxis, Scale = faces[0].Scale, Offset = faces[0].Offset, TexWidth = faces[0].TexWidth, TexHeight = faces[0].TexHeight,
+				} );
+			if ( BrushObject( "in_front", around, mats, false, relativeTo: Vector3.Zero, isStatic: false, separate: true, noCollision: true ) is not { } copy ) continue;
+			var original = ((JsonArray)go["Children"]!).OfType<JsonObject>().First( k => (string?)k["Name"] == "faces" );
+			var part = ((JsonArray)copy["Components"]!).OfType<JsonObject>().First( c => (string?)c["__type"] == "Sandbox.MeshComponent" );
+			part["RenderType"] = "ShadowsOnly";
+			part["Color"] = ((JsonArray)original["Components"]!).OfType<JsonObject>().First( c => (string?)c["__type"] == "Sandbox.MeshComponent" )["Color"]!.DeepClone();
+			AddChild( go, copy );
+			AddComponent( go, Component( "MpPrtInFront", ("StandIns", string.Join( ";", behind.Select( f => f.Name ) )) ) );
+			if ( !volumes.Any( v => v.Centre == (from + to) / 2 ) ) volumes.Add( ("unlit", (from + to) / 2, new Vector3[6]) );
 		}
 	}
 

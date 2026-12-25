@@ -290,17 +290,29 @@ The map maker's own GMod screenshots were compared with s&box ones from the same
 - **Props have no shine of their own in Source.** VertexLitGeneric only has its `$envmap`, which MapPorter writes into the glow
   texture. s&box's `standard` shader also reflects 4% of the surroundings on every material, evened out to the light on the
   surface, so a dark prop could be three times as bright as in GMod. No setting turns that off (`generic` is an alias of `standard`).
-  At full roughness it is a nearly constant 0.012 to 0.02 of the light, so props get roughness 1 and a colour texture that is
-  0.016 darker (`PropShine`, `_prop.tga`). The sum is GMod's picture. See-through materials with an `$envmap` keep the old look.
-  v137 used a shader of its own for this. That gave the same picture without s&box's own material settings.
+  With an EnvmapProbe near, that is. Converted maps have none (see v139), so props only need roughness 1. v137 used a shader of its
+  own for this, and v138 made the colour textures 0.016 darker, which turned dark props black.
 - **The v136 effects script never loaded.** s&box's script reader (Breen) takes only literals and the script's own constants in a
   `const`, so `float.MaxValue` stopped the whole file and with it all rain, shakes and messages. A normal C# compiler accepts it:
   check scripts with `ScriptSystem.LoadFiles` from s&box's own assemblies before a release.
-- **A force field across a hangar door vanished while the hangar's stand-in faded.** s&box draws see-through things in order of
-  the nearest corner of their boxes. The stand-in room's box reaches past the door's, so it was drawn over it. What is see-through
-  within 64 units of a stand-in is tagged `before_standin`, and `MpPrtFadeBrush.KeepInFront` scales it towards the eye (3% at
-  most) while the stand-in fades. That changes the order but not the picture.
 - **A window's areaportal closes by the distance to its stand-in**, because in Source the window takes over that brush's model. It
   used the portal's own opening, so from some sides the real room went away while its stand-in was still faint.
 - **`env_laser` without a render mode is at full brightness**: Source ignores `renderamt` then.
 - **`env_steam`** (type 0) becomes a particle effect with the engine's own numbers.
+
+## v139 (2026-12-25): the hangar door for real, dark props
+
+- **`GameObject.GetBounds()` only knows boxes of colliders and models.** A MeshComponent without collision has an empty one, so
+  v138's force field was never moved, and a stand-in's fade was measured from the middle of the room. MapPorter now writes the box
+  into `MpPrtFadeBrush` (`BoxMins`, `BoxMaxs`), and the distance is to its nearest point, as in Source.
+- **A force field in front of a fading stand-in** (`KeepInFront`, `MpPrtInFront`). s&box draws see-through things from far to near
+  by the nearest point of their boxes. Moving the force field to the eye could make it show through its frame. Instead it has a
+  copy with a speck at each corner of a box around both, drawn only during the fade. The copy has no lightmap, and a tiny black
+  probe volume keeps it unlit. Only for faces that vrad gave no light.
+- **Props had 0.016 taken off their texture for a reflection that isn't there.** Without an EnvmapProbe s&box's shader adds no
+  reflection, and vbsp removes env_cubemap entities, so no converted map has one. In v138's reactor room the stair posts and the seams
+  of the core were pure black. Props use their plain texture again.
+- **`$envmapcontrast` on models** squares what each spot reflects. MapPorter squared the average reflection, which loses the
+  lamps in a dark room. It now uses the average of the squares (`Vtf.CubeSquares`).
+- **The map's workshop screenshot 6 shows an older reactor core**: no fins under the top and no upright seams on the ball. It isn't
+  a reference for that model. The lights of the current .bsp on the current model give what s&box shows.

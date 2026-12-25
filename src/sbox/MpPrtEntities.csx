@@ -1512,6 +1512,11 @@ public class MpPrtFadeBrush : Component
 	[Property] public float TranslucencyLimit { get; set; } = 0;
 	/// <summary>The brush's own name, which the window's areaportal has as its target.</summary>
 	[Property] public string TargetName { get; set; } = "";
+	/// <summary>The brush's box, from where it stands. MapPorter writes it: s&box only knows the box of what is solid.</summary>
+	[Property] public Vector3 BoxMins { get; set; }
+	[Property] public Vector3 BoxMaxs { get; set; }
+	/// <summary>Whether it is part see-through right now.</summary>
+	public bool Fading;
 	float alpha = -1;
 	List<MeshComponent> drawn;
 	List<Color> tints;
@@ -1519,57 +1524,6 @@ public class MpPrtFadeBrush : Component
 	// its box, from where it stands
 	BBox box;
 	bool near;
-	// see-through things right before it, such as a force field across the door: where each stands, its box, and whether it's moved
-	List<GameObject> front;
-	List<Vector3> frontAt = new List<Vector3>();
-	List<BBox> frontBox = new List<BBox>();
-	List<bool> frontMoved = new List<bool>();
-	float nextFront;
-
-	/// <summary>s&box draws what is see-through in order of the nearest corner of its box. A room's box often reaches past that of
-	/// the force field across its door, so the fading stand-in would be drawn over it. While it fades, such a thing is drawn as much
-	/// nearer to the eye as that takes and that much smaller, which looks the same.</summary>
-	void KeepInFront( Vector3 eye, float before, bool fading )
-	{
-		if ( front == null )
-		{
-			if ( !fading ) return;
-			front = new List<GameObject>();
-		}
-		// one that was switched off had no box: look again now and then
-		if ( fading && Time.Now > nextFront )
-		{
-			nextFront = Time.Now + 1;
-			foreach ( GameObject g in Scene.FindAllWithTag( "before_standin" ) )
-			{
-				if ( front.Contains( g ) ) continue;
-				BBox b = g.GetBounds();
-				if ( b.Size.Length < 1 ) continue;
-				BBox own = box.Translate( GameObject.WorldPosition );
-				if ( !own.Grow( 64 ).Overlaps( b ) ) continue;
-				front.Add( g );
-				frontAt.Add( g.WorldPosition );
-				frontBox.Add( b );
-				frontMoved.Add( false );
-			}
-		}
-		for ( int i = 0; i < front.Count; i++ )
-		{
-			if ( !front[i].IsValid ) continue;
-			float f = 1;
-			if ( fading )
-			{
-				BBox b = frontBox[i];
-				float d = eye.Distance( new Vector3( Math.Clamp( eye.x, b.Mins.x, b.Maxs.x ), Math.Clamp( eye.y, b.Mins.y, b.Maxs.y ), Math.Clamp( eye.z, b.Mins.z, b.Maxs.z ) ) );
-				if ( d > before && d > 1 ) f = Math.Clamp( before / d, 0.9f, 1 );
-			}
-			if ( f == 1 && !frontMoved[i] ) continue;
-			frontMoved[i] = f < 1;
-			front[i].WorldPosition = eye + (frontAt[i] - eye) * f;
-			front[i].LocalScale = new Vector3( f, f, f );
-		}
-	}
-
 	/// <summary>A window's stand-in often lies exactly on the walls behind it, and which of the two shows would change from pixel
 	/// to pixel. So it is drawn a thousandth nearer to the eye and that much smaller, which looks the same but is always in front.</summary>
 	void Nearer( Vector3 eye, bool shown )
@@ -1600,7 +1554,7 @@ public class MpPrtFadeBrush : Component
 	{
 		if ( drawn == null )
 		{
-			box = GameObject.GetBounds().Translate( -GameObject.WorldPosition );
+			box = new BBox( BoxMins, BoxMaxs );
 			drawn = new List<MeshComponent>();
 			tints = new List<Color>();
 			foreach ( MeshComponent m in GameObject.Components.GetAll<MeshComponent>( FindMode.EverythingInSelfAndDescendants ) )
@@ -1622,7 +1576,7 @@ public class MpPrtFadeBrush : Component
 		float a = FadeEnd > FadeStart ? TranslucencyLimit + (d - FadeStart) / (FadeEnd - FadeStart) * (1 - TranslucencyLimit) : (d >= FadeEnd ? 1 : TranslucencyLimit);
 		a = Math.Clamp( a, Math.Clamp( TranslucencyLimit, 0, 1 ), 1 );
 		Nearer( c, a > 0.002f );
-		KeepInFront( c, d * 0.999f - 4, a > 0.002f && a < 1 );
+		Fading = a > 0.002f && a < 1;
 		if ( a == alpha || (Math.Abs( a - alpha ) < 0.002f && a > 0 && a < 1) ) return;
 		alpha = a;
 		for ( int i = 0; i < drawn.Count; i++ )
@@ -1633,6 +1587,35 @@ public class MpPrtFadeBrush : Component
 			drawn[i].RenderType = shown ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
 			Color t = tints[i];
 			drawn[i].Color = new Color( t.r, t.g, t.b, t.a * a );
+		}
+	}
+}
+
+/// <summary>Something see-through right in front of a window's stand-in, such as the force field across a hangar door. While the
+/// stand-in fades, its copy is drawn instead, which looks the same but has a box around the stand-in too: s&box draws see-through
+/// things from far to near by the nearest point of their boxes, so the stand-in can't cover it.</summary>
+public class MpPrtInFront : Component
+{
+	[Property] public string StandIns { get; set; } = "";
+	List<MpPrtFadeBrush> behind;
+	bool swapped;
+
+	protected override void OnUpdate()
+	{
+		if ( behind == null )
+		{
+			behind = new List<MpPrtFadeBrush>();
+			string names = ";" + StandIns + ";";
+			foreach ( MpPrtFadeBrush f in Scene.GetAllComponents<MpPrtFadeBrush>() ) if ( names.Contains( ";" + f.TargetName + ";" ) ) behind.Add( f );
+		}
+		bool fading = false;
+		for ( int i = 0; i < behind.Count; i++ ) if ( behind[i].IsValid && behind[i].Fading ) fading = true;
+		if ( fading == swapped ) return;
+		swapped = fading;
+		foreach ( MeshComponent m in GameObject.Components.GetAll<MeshComponent>( FindMode.EverythingInSelfAndDescendants ) )
+		{
+			if ( m.GameObject.Name == "faces" ) m.RenderType = fading ? ModelRenderer.ShadowRenderType.ShadowsOnly : ModelRenderer.ShadowRenderType.On;
+			else if ( m.GameObject.Name == "in_front" ) m.RenderType = fading ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
 		}
 	}
 }

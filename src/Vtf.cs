@@ -70,6 +70,22 @@ static class Vtf
 		catch ( Exception e ) when ( e is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentException ) { return null; }
 	}
 
+	/// <summary>How much more the average of the squares of a cubemap's colours is than the square of their average.</summary>
+	public static System.Numerics.Vector3 CubeSquares( byte[] d )
+	{
+		if ( CubeAverage( d ) is not { } avg ) return System.Numerics.Vector3.One;
+		var sum = System.Numerics.Vector3.Zero; var n = 0;
+		for ( var f = 0; f < 6; f++ )
+		{
+			var img = Decode( d, f );
+			for ( var i = 0; i < img.Rgba.Length; i += 4 )
+				sum += new System.Numerics.Vector3( MathF.Pow( img.Rgba[i] / 255f, 4.4f ), MathF.Pow( img.Rgba[i + 1] / 255f, 4.4f ), MathF.Pow( img.Rgba[i + 2] / 255f, 4.4f ) );
+			n += img.Rgba.Length / 4;
+			if ( !img.IsEnvmap ) break;
+		}
+		return System.Numerics.Vector3.Max( System.Numerics.Vector3.One, sum / n / System.Numerics.Vector3.Max( avg * avg, new System.Numerics.Vector3( 1e-6f ) ) );
+	}
+
 	public static Image Decode( byte[] d ) => Decode( d, 0 );
 
 	public static Image Decode( byte[] d, int face )

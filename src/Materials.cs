@@ -18,6 +18,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	public System.Numerics.Vector3 EnvAverage { get; set; } = new( 0.25f );
 	// while converting a variant for one spot of the map: the env_cubemap there, and the suffix of the variant's name
 	System.Numerics.Vector3? envHere;
+	System.Numerics.Vector3 envSquaresHere = System.Numerics.Vector3.One;
+	/// <summary>How much more the average of the squares of what the cubemaps show is than the square of the average.</summary>
+	public System.Numerics.Vector3 EnvSquares { get; set; } = System.Numerics.Vector3.One;
 	string variantSuffix = "";
 	readonly Dictionary<string, string> variants = new( StringComparer.Ordinal );
 	readonly Dictionary<string, bool> envFoldable = new( StringComparer.Ordinal );
@@ -83,12 +86,12 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	public static string EnvKey( System.Numerics.Vector3 q ) => $"{q.X:0.####}_{q.Y:0.####}_{q.Z:0.####}".Replace( '.', 'p' ).Replace( '-', 'm' );
 
 	/// <summary>Source picks the env_cubemap nearest the model: a copy of the material that reflects that one's colour.</summary>
-	public string GetWithEnv( string material, System.Numerics.Vector3 env, string key )
+	public string GetWithEnv( string material, System.Numerics.Vector3 env, string key, System.Numerics.Vector3 squares )
 	{
 		material = Paths.Norm( material );
 		var id = material + "|" + key;
 		if ( variants.TryGetValue( id, out var path ) ) return path;
-		envHere = env; variantSuffix = "_cm" + key;
+		envHere = env; envSquaresHere = squares; variantSuffix = "_cm" + key;
 		try { path = Convert( material ); }
 		finally { envHere = null; variantSuffix = ""; }
 		return variants[id] = path;
@@ -137,11 +140,6 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		done[material] = path;
 		return path;
 	}
-
-	/// <summary>How much light s&box's standard shader reflects off a surface at full roughness, next to the light that falls on it:
-	/// its fixed 4% through the GGX lookup table is 0.012 to 0.02 at any angle but the steepest. It evens the cubemap's brightness
-	/// out with the light on the surface, so this much less in the texture gives the same picture as no reflection at all.</summary>
-	const float PropShine = 0.016f;
 
 	/// <summary>Added to a material's name to get its see-through twin, for what fades or is drawn part transparent. s&box
 	/// fades a solid material by leaving out pixels (alpha to coverage); only a translucent one blends smoothly.</summary>
@@ -290,12 +288,11 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		// v15 only changed materials with values for some hardware only (">=DX90" blocks, "srgb?" keys), v16 only those with
 		// $basealphaenvmapmask, v17 only those with a glowing detail texture or $nofog
 		var glowDetail = kv.GetValueOrDefault( "$detailblendmode", "0" ).Trim() == "5" && kv.GetValueOrDefault( "$detail", "" ).Trim().Length > 0;
-		// v19 only changed props: s&box's shader puts a reflection of the surroundings on everything, where Source's VertexLitGeneric
-		// has only its $envmap, which is already in the glow texture. At full roughness that reflection is the same small part of the
-		// light everywhere, and the prop's texture is that much darker (PropShine). See-through props keep s&box's reflection, because
-		// theirs isn't written anywhere else.
+		// v20 only changed props: Source's VertexLitGeneric has no shine of its own, only its $envmap, which is already in the glow
+		// texture, so props are fully rough. s&box reflects nothing else on them: a converted map has no EnvmapProbe (vbsp takes the
+		// env_cubemaps out of the entities), and without one its shader adds no reflection at all.
 		var prop = shader == "vertexlitgeneric" && !(kv.ContainsKey( "$envmap" ) && kv.TryGetValue( "$translucent", out var glass ) && glass.Trim() is "1" or "true");
-		var Marker = $"// Converted from Source material by MapPorter (materials v{(prop ? 19 : glowDetail || Flag( "$nofog" ) ? 17 : Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
+		var Marker = $"// Converted from Source material by MapPorter (materials v{(prop ? 20 : glowDetail || Flag( "$nofog" ) ? 17 : Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
 		// v12 only changed $additive materials (they now also declare F_TRANSLUCENT), so v11 files of other materials still stand
 		var additiveMat = kv.TryGetValue( "$additive", out var addv ) && addv.Trim() is not ("" or "0");
 		// still good if it's from this version, from the file GMod uses, and none of its textures has gone missing
@@ -381,7 +378,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			// x mask. That is s&box's self-illumination with no albedo factor: the reflection (at the nearest cubemap's average
 			// colour) becomes the self-illum texture. A material that already self-illuminates gets it folded into its colour.
 			var envRefl = !alphaTest && !translucent && kv.ContainsKey( "$envmap" ) ? EnvTexture( shader, kv, !selfIllum ) : null;
-			Line( sb, "TextureColor", (selfIllum ? envRefl : null) ?? (prop && !selfIllum ? PropTexture( kv ) : null) ?? Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
+			Line( sb, "TextureColor", (selfIllum ? envRefl : null) ?? Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
 			// $detailblendmode 5 adds the detail texture on top of the lit surface, unlit (TextureCombinePostLighting)
 			if ( glowDetail && !selfIllum && GlowDetail( kv, envRefl ) is { } glow )
 			{
@@ -511,9 +508,19 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		}
 		if ( tint.X + tint.Y + tint.Z <= 0.0005f ) return null;
 		float Num( string k, float d ) => kv.TryGetValue( k, out var v ) && float.TryParse( v.Trim().Trim( '[', ']' ), NumberStyles.Float, CultureInfo.InvariantCulture, out var f ) ? f : d;
+		// $envmapcontrast squares what each spot reflects, and the average of the squares is more than the square of the average:
+		// the lamps in a dark room still show
+		var squares = shader.StartsWith( "vertexlit" ) ? envHere is null ? EnvSquares : envSquaresHere : System.Numerics.Vector3.One;
+		// a named cubemap texture reflects its own average; "env_cubemap" reflects the nearest one's (or the map's)
+		var env = envHere ?? EnvAverage;
+		if ( kv.TryGetValue( "$envmap", out var em ) && !em.Trim().Equals( "env_cubemap", StringComparison.OrdinalIgnoreCase ) && content.Read( Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( em ), @"^materials/", "" ), ".vtf" ) ) is { } edata && Vtf.CubeAverage( edata ) is { } eavg )
+		{
+			env = eavg;
+			if ( squares != System.Numerics.Vector3.One ) squares = Vtf.CubeSquares( edata );
+		}
 		var contrast = Num( "$envmapcontrast", 0 ); var saturation = Num( "$envmapsaturation", 1 );
 		var stem = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( bsrc ), @"^materials/", "" ), ".vtf" )[..^4];
-		var key = string.Create( CultureInfo.InvariantCulture, $"{tint.X:0.####}_{tint.Y:0.####}_{tint.Z:0.####}{(contrast != 0 ? $"_c{contrast:0.##}" : "")}{(saturation != 1 ? $"_s{saturation:0.##}" : "")}" ).Replace( '.', 'p' );
+		var key = string.Create( CultureInfo.InvariantCulture, $"{tint.X:0.####}_{tint.Y:0.####}_{tint.Z:0.####}{(contrast != 0 ? $"_c{contrast:0.##}{(squares != System.Numerics.Vector3.One ? "sq" : "")}" : "")}{(saturation != 1 ? $"_s{saturation:0.##}" : "")}" ).Replace( '.', 'p' );
 		// $basealphaenvmapmask reads the mask inverted: "specularFactor *= 1.0 - baseColor.a" in both VertexLitGeneric's and
 		// LightmappedGeneric's pixel shader. The $phong shader is another one, where the alpha masks as it is.
 		var phong = Flag( "$phong" ) && shader.StartsWith( "vertexlit" );
@@ -521,10 +528,6 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		// "has a normal map and $basealphaenvmapmask. Must use $normalmapalphaenvmapmask to get specular": no reflection at all
 		if ( baseAlpha && !phong && shader.StartsWith( "vertexlit" ) && kv.ContainsKey( "$bumpmap" ) ) return null;
 		var maskMode = baseAlpha ? phong ? "a" : "b" : Flag( "$normalmapalphaenvmapmask" ) ? "n" : kv.ContainsKey( "$envmapmask" ) ? "m" : "1";
-		// a named cubemap texture reflects its own average; "env_cubemap" reflects the nearest one's (or the map's)
-		var env = envHere ?? EnvAverage;
-		if ( kv.TryGetValue( "$envmap", out var em ) && !em.Trim().Equals( "env_cubemap", StringComparison.OrdinalIgnoreCase ) && content.Read( Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( em ), @"^materials/", "" ), ".vtf" ) ) is { } edata && Vtf.CubeAverage( edata ) is { } eavg )
-			env = eavg;
 		// in steps of 0.05: nearby cubemaps of a room share one texture
 		env = QuantizeEnv( env );
 		var envKey = EnvKey( env );
@@ -557,7 +560,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 				var b = reflectionOnly ? System.Numerics.Vector3.Zero : new System.Numerics.Vector3( ToLinear( img.Rgba[i] ), ToLinear( img.Rgba[i + 1] ), ToLinear( img.Rgba[i + 2] ) );
 				// as in the pixel shader: contrast blends towards the square, saturation away from grey
 				var spec = add * m;
-				if ( contrast != 0 ) spec = System.Numerics.Vector3.Lerp( spec, spec * spec, contrast );
+				if ( contrast != 0 ) spec = System.Numerics.Vector3.Lerp( spec, spec * spec * squares, contrast );
 				if ( saturation != 1 ) spec = System.Numerics.Vector3.Lerp( new( System.Numerics.Vector3.Dot( spec, new( 0.299f, 0.587f, 0.114f ) ) ), spec, saturation );
 				rgba[i] = ToGamma( b.X + spec.X );
 				rgba[i + 1] = ToGamma( b.Y + spec.Y );
@@ -648,26 +651,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	}
 
 	/// <summary>Writes a VTF as .tga under the project's Assets, returns its project path (or null when missing).</summary>
-	/// <summary>A prop's colour texture without the light s&box's reflection adds to it (PropShine).</summary>
-	string? PropTexture( Dictionary<string, string> kv )
-	{
-		if ( !kv.TryGetValue( "$basetexture", out var source ) || source.Length == 0 ) return null;
-		// the tint multiplies the texture but not the reflection
-		var tint = new Vector3( 1 );
-		if ( kv.TryGetValue( "$color", out var col ) || kv.TryGetValue( "$color2", out col ) )
-		{
-			var n = Regex.Matches( ColorVec( col ), @"\d*\.\d+" ).Select( m => float.Parse( m.Value, CultureInfo.InvariantCulture ) ).ToList();
-			tint = new Vector3( FromSrgb( n[0] ), FromSrgb( n[1] ), FromSrgb( n[2] ) );
-		}
-		var less = new Vector3( PropShine ) / Vector3.Max( tint, new Vector3( PropShine ) );
-		var suffix = tint == Vector3.One ? "_prop" : string.Create( CultureInfo.InvariantCulture, $"_prop_{less.X:0.###}_{less.Y:0.###}_{less.Z:0.###}" ).Replace( '.', 'p' );
-		return Texture( source, suffix, false, false, less );
-	}
-
-	static float FromSrgb( float v ) => v <= 0.04045f ? v / 12.92f : MathF.Pow( (v + 0.055f) / 1.055f, 2.4f );
-	static float ToSrgb( float v ) => v <= 0.0031308f ? v * 12.92f : 1.055f * MathF.Pow( v, 1 / 2.4f ) - 0.055f;
-
-	string? Texture( string source, string suffix, bool normal, bool alphaAsMask, Vector3 less = default )
+	string? Texture( string source, string suffix, bool normal, bool alphaAsMask )
 	{
 		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( source ), @"^materials/", "" ), ".vtf" );
 		var stem = vtf[..^4];
@@ -690,14 +674,6 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			{
 				rgba = (byte[])rgba.Clone();
 				for ( var i = 0; i < rgba.Length; i += 4 ) { rgba[i + 1] = (byte)(255 - rgba[i + 1]); rgba[i + 3] = 255; }
-			}
-			else if ( less != default )
-			{
-				rgba = (byte[])rgba.Clone();
-				var table = new byte[3][];
-				for ( var c = 0; c < 3; c++ )
-					table[c] = Enumerable.Range( 0, 256 ).Select( v => (byte)MathF.Round( ToSrgb( MathF.Max( 0, FromSrgb( v / 255f ) - less[c] ) ) * 255 ) ).ToArray();
-				for ( var i = 0; i < rgba.Length; i++ ) if ( i % 4 != 3 ) rgba[i] = table[i % 4][rgba[i]];
 			}
 			Vtf.WriteTga( outPath, img.Width, img.Height, rgba, !normal && !alphaAsMask && img.HasAlpha );
 			TexturesWritten++;

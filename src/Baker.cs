@@ -431,7 +431,8 @@ static class Baker
 			if ( e0.TryGetValue( "targetname", out var lon ) && lon.Count > 0 && lon[0].Length > 0 && e0.TryGetValue( "origin", out var loo ) && loo.Count > 0 )
 				originOfName.TryAdd( lon[0], ParseVec( loo[0] ) );
 		// func_areaportalwindow: its target brush stands in for what's behind the window, and is only drawn from far away
-		var fading = new List<JsonObject>();
+		var fading = new List<(JsonObject Go, Vector3 Mins, Vector3 Maxs)>();
+		var glassy = new List<(JsonObject Go, Vector3 Mins, Vector3 Maxs)>();
 		var fadeWindows = new Dictionary<string, (float Start, float End, float Limit)>( StringComparer.OrdinalIgnoreCase );
 		foreach ( var e0 in ents )
 			if ( e0.TryGetValue( "classname", out var fc ) && fc.Count > 0 && fc[0] == "func_areaportalwindow" && e0.TryGetValue( "target", out var ft ) && ft.Count > 0 )
@@ -1069,9 +1070,11 @@ static class Baker
 					behaviour = Component( "MpPrtBrush", ("TargetName", K( "targetname" ) ?? ""), ("StartDisabled", K( "StartDisabled" ) == "1" || (cls == "func_wall_toggle" && ((int.TryParse( K( "spawnflags" ), out var wtf ) ? wtf : 0) & 1) != 0)) );
 				if ( behaviour is not null ) { AddComponent( go, behaviour ); behaviours++; }
 				if ( K( "targetname" ) is { Length: > 0 } fwName && fadeWindows.TryGetValue( fwName, out var fw ) )
-					AddComponent( go, Component( "MpPrtFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit),
-						("TargetName", fwName), ("Solid", StandsForRoom( world, mi )) ) );
-				if ( K( "targetname" ) is { Length: > 0 } fadeName && fadeWindows.ContainsKey( fadeName ) && !StandsForRoom( world, mi ) ) fading.Add( go );
+					AddComponent( go, Component( "MpPrtFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit), ("TargetName", fwName) ) );
+				var stands = origin != Vector3.Zero && IsCentered( world, mi ) ? origin : Vector3.Zero;
+				if ( K( "targetname" ) is { Length: > 0 } fadeName && fadeWindows.ContainsKey( fadeName ) ) fading.Add( (go, world.Models[mi].Mins + stands, world.Models[mi].Maxs + stands) );
+				else if ( behaviour?["__type"]?.GetValue<string>() is null or "MpPrtBrush" && K( "parentname" ) is not { Length: > 0 } )
+					glassy.Add( (go, world.Models[mi].Mins + stands, world.Models[mi].Maxs + stands) );
 				if ( K( "parentname" ) is { Length: > 0 } parent ) parented.Add( (go, parent, origin) );
 				if ( K( "targetname" ) is { Length: > 0 } tname2 ) named[tname2] = (go, origin);
 				AddChild( entGo, go );
@@ -1751,7 +1754,8 @@ static class Baker
 			}
 		}
 		// after the lightmaps: the copies share their meshes' place in it
-		foreach ( var go in fading ) AddBlendCopies( go, mats );
+		foreach ( var f in fading ) AddBlendCopies( f.Go, mats );
+		MarkInFront( fading, glassy, mats );
 		if ( skyScene is not null )
 		{
 			var skyScenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + "_skybox.scene" );
@@ -1841,12 +1845,19 @@ static class Baker
 		return $"{F( r / 255 )},{F( g / 255 )},{F( b / 255 )},{F( a / 255 )}";
 	}
 
-	/// <summary>Whether a window's stand-in is a copy of the room behind it instead of a pane over the opening. Halfway through
-	/// its fade a see-through room shows the wrong things behind it, so a room changes over at once.</summary>
-	static bool StandsForRoom( BspWorld w, int model )
+	/// <summary>Marks what is see-through right in front of a window's stand-in, such as a force field across a hangar door, so that
+	/// MpPrtFadeBrush can keep it in front while the stand-in fades: s&box draws see-through things in order of the nearest corner
+	/// of their boxes, and a room's box often reaches past the door's.</summary>
+	static void MarkInFront( List<(JsonObject Go, Vector3 Mins, Vector3 Maxs)> fading, List<(JsonObject Go, Vector3 Mins, Vector3 Maxs)> glassy, MaterialConverter mats )
 	{
-		var size = w.Models[model].Maxs - w.Models[model].Mins;
-		return MathF.Min( size.X, MathF.Min( size.Y, size.Z ) ) > 64;
+		foreach ( var (go, mins, maxs) in glassy )
+		{
+			if ( !fading.Any( f => Vector3.Max( mins, f.Mins - new Vector3( 64 ) ) is var lo && Vector3.Min( maxs, f.Maxs + new Vector3( 64 ) ) is var hi && lo.X <= hi.X && lo.Y <= hi.Y && lo.Z <= hi.Z ) ) continue;
+			foreach ( var k in ((JsonArray)go["Children"]!).OfType<JsonObject>() )
+				if ( ((JsonArray)k["Components"]!).OfType<JsonObject>().Any( c => c["__type"]?.GetValue<string>() == "Sandbox.MeshComponent" && c["Collision"]?.GetValue<string>() == "None"
+					&& ((JsonArray)c["Mesh"]!["Materials"]!).All( m => m?.GetValue<string>() is { } v && mats.IsSeeThrough( v ) ) ) )
+					k["Tags"] = "before_standin";
+		}
 	}
 
 	/// <summary>Gives every drawn mesh of a fading brush a copy in see-through materials, which MpPrtFadeBrush shows while the
@@ -2071,7 +2082,7 @@ static class Baker
 
 	static void WriteRuntimeCode( string projectRoot, Action<string> w )
 	{
-		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader", "mapporter_prop.shader" } )
+		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader" } )
 		{
 			using var res = typeof( Baker ).Assembly.GetManifestResourceStream( name );
 			if ( res is null ) continue;

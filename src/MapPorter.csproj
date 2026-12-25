@@ -23,6 +23,5 @@
     <EmbeddedResource Include="sbox/MpPrtAmbientProbes.csx" LogicalName="MpPrtAmbientProbes.csx" />
     <EmbeddedResource Include="sbox/MpPrtColorCorrection.csx" LogicalName="MpPrtColorCorrection.csx" />
     <EmbeddedResource Include="sbox/mapporter_color_correction.shader" LogicalName="mapporter_color_correction.shader" />
-    <EmbeddedResource Include="sbox/mapporter_prop.shader" LogicalName="mapporter_prop.shader" />
   </ItemGroup>
 </Project>

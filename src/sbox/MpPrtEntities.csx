@@ -1504,14 +1504,12 @@ public class MpPrtColorCorrection : MpPrtEntity
 
 /// <summary>A func_areaportalwindow's window brush: a cheap stand-in for the room behind it. As in Source
 /// (C_FuncAreaPortalWindow::GetDistanceBlend) its opacity follows the distance to it: TranslucencyLimit up to FadeStart,
-/// rising to fully solid at FadeEnd. At zero it isn't drawn at all. A stand-in for a whole room doesn't fade: the room itself
-/// is there until just before FadeEnd, and then the solid stand-in takes its place.</summary>
+/// rising to fully solid at FadeEnd. At zero it isn't drawn at all.</summary>
 public class MpPrtFadeBrush : Component
 {
 	[Property] public float FadeStart { get; set; } = 128;
 	[Property] public float FadeEnd { get; set; } = 512;
 	[Property] public float TranslucencyLimit { get; set; } = 0;
-	[Property] public bool Solid { get; set; } = false;
 	/// <summary>The brush's own name, which the window's areaportal has as its target.</summary>
 	[Property] public string TargetName { get; set; } = "";
 	float alpha = -1;
@@ -1521,6 +1519,56 @@ public class MpPrtFadeBrush : Component
 	// its box, from where it stands
 	BBox box;
 	bool near;
+	// see-through things right before it, such as a force field across the door: where each stands, its box, and whether it's moved
+	List<GameObject> front;
+	List<Vector3> frontAt = new List<Vector3>();
+	List<BBox> frontBox = new List<BBox>();
+	List<bool> frontMoved = new List<bool>();
+	float nextFront;
+
+	/// <summary>s&box draws what is see-through in order of the nearest corner of its box. A room's box often reaches past that of
+	/// the force field across its door, so the fading stand-in would be drawn over it. While it fades, such a thing is drawn as much
+	/// nearer to the eye as that takes and that much smaller, which looks the same.</summary>
+	void KeepInFront( Vector3 eye, float before, bool fading )
+	{
+		if ( front == null )
+		{
+			if ( !fading ) return;
+			front = new List<GameObject>();
+		}
+		// one that was switched off had no box: look again now and then
+		if ( fading && Time.Now > nextFront )
+		{
+			nextFront = Time.Now + 1;
+			foreach ( GameObject g in Scene.FindAllWithTag( "before_standin" ) )
+			{
+				if ( front.Contains( g ) ) continue;
+				BBox b = g.GetBounds();
+				if ( b.Size.Length < 1 ) continue;
+				BBox own = box.Translate( GameObject.WorldPosition );
+				if ( !own.Grow( 64 ).Overlaps( b ) ) continue;
+				front.Add( g );
+				frontAt.Add( g.WorldPosition );
+				frontBox.Add( b );
+				frontMoved.Add( false );
+			}
+		}
+		for ( int i = 0; i < front.Count; i++ )
+		{
+			if ( !front[i].IsValid ) continue;
+			float f = 1;
+			if ( fading )
+			{
+				BBox b = frontBox[i];
+				float d = eye.Distance( new Vector3( Math.Clamp( eye.x, b.Mins.x, b.Maxs.x ), Math.Clamp( eye.y, b.Mins.y, b.Maxs.y ), Math.Clamp( eye.z, b.Mins.z, b.Maxs.z ) ) );
+				if ( d > before && d > 1 ) f = Math.Clamp( before / d, 0.9f, 1 );
+			}
+			if ( f == 1 && !frontMoved[i] ) continue;
+			frontMoved[i] = f < 1;
+			front[i].WorldPosition = eye + (frontAt[i] - eye) * f;
+			front[i].LocalScale = new Vector3( f, f, f );
+		}
+	}
 
 	/// <summary>A window's stand-in often lies exactly on the walls behind it, and which of the two shows would change from pixel
 	/// to pixel. So it is drawn a thousandth nearer to the eye and that much smaller, which looks the same but is always in front.</summary>
@@ -1573,8 +1621,8 @@ public class MpPrtFadeBrush : Component
 		float d = Distance( c );
 		float a = FadeEnd > FadeStart ? TranslucencyLimit + (d - FadeStart) / (FadeEnd - FadeStart) * (1 - TranslucencyLimit) : (d >= FadeEnd ? 1 : TranslucencyLimit);
 		a = Math.Clamp( a, Math.Clamp( TranslucencyLimit, 0, 1 ), 1 );
-		if ( Solid ) a = a > 0.9f ? 1 : 0;
 		Nearer( c, a > 0.002f );
+		KeepInFront( c, d * 0.999f - 4, a > 0.002f && a < 1 );
 		if ( a == alpha || (Math.Abs( a - alpha ) < 0.002f && a > 0 && a < 1) ) return;
 		alpha = a;
 		for ( int i = 0; i < drawn.Count; i++ )

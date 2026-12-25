@@ -138,8 +138,10 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		return path;
 	}
 
-	/// <summary>MapPorter's own shader for props, written into the project next to its scripts.</summary>
-	const string PropShader = "shaders/mapporter/mapporter_prop.shader";
+	/// <summary>How much light s&box's standard shader reflects off a surface at full roughness, next to the light that falls on it:
+	/// its fixed 4% through the GGX lookup table is 0.012 to 0.02 at any angle but the steepest. It evens the cubemap's brightness
+	/// out with the light on the surface, so this much less in the texture gives the same picture as no reflection at all.</summary>
+	const float PropShine = 0.016f;
 
 	/// <summary>Added to a material's name to get its see-through twin, for what fades or is drawn part transparent. s&box
 	/// fades a solid material by leaving out pixels (alpha to coverage); only a translucent one blends smoothly.</summary>
@@ -150,7 +152,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		var source = Path.Combine( assetsRoot, vmat );
 		if ( vmat.StartsWith( "materials/tools/" ) || !File.Exists( source ) || IsSeeThrough( vmat ) ) return vmat;
 		var text = File.ReadAllText( source );
-		var shader = Regex.Match( text, "\tshader \"(standard\\.vfx|shaders/mapporter/[^\"]+)\"\r?\n" );
+		var shader = Regex.Match( text, "\tshader \"standard\\.vfx\"\r?\n" );
 		if ( !shader.Success ) return vmat;
 		text = text.Insert( shader.Index + shader.Length, "\tF_TRANSLUCENT 1\n" );
 		var target = vmat[..^".vmat".Length] + "_blend.vmat";
@@ -288,11 +290,12 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		// v15 only changed materials with values for some hardware only (">=DX90" blocks, "srgb?" keys), v16 only those with
 		// $basealphaenvmapmask, v17 only those with a glowing detail texture or $nofog
 		var glowDetail = kv.GetValueOrDefault( "$detailblendmode", "0" ).Trim() == "5" && kv.GetValueOrDefault( "$detail", "" ).Trim().Length > 0;
-		// v18 only changed what props wear: s&box's own shader puts a reflection of the surroundings on everything, where Source's
-		// VertexLitGeneric has only its $envmap, which is already in the glow texture. See-through props keep s&box's reflection,
-		// because theirs isn't written anywhere else.
+		// v19 only changed props: s&box's shader puts a reflection of the surroundings on everything, where Source's VertexLitGeneric
+		// has only its $envmap, which is already in the glow texture. At full roughness that reflection is the same small part of the
+		// light everywhere, and the prop's texture is that much darker (PropShine). See-through props keep s&box's reflection, because
+		// theirs isn't written anywhere else.
 		var prop = shader == "vertexlitgeneric" && !(kv.ContainsKey( "$envmap" ) && kv.TryGetValue( "$translucent", out var glass ) && glass.Trim() is "1" or "true");
-		var Marker = $"// Converted from Source material by MapPorter (materials v{(prop ? 18 : glowDetail || Flag( "$nofog" ) ? 17 : Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
+		var Marker = $"// Converted from Source material by MapPorter (materials v{(prop ? 19 : glowDetail || Flag( "$nofog" ) ? 17 : Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
 		// v12 only changed $additive materials (they now also declare F_TRANSLUCENT), so v11 files of other materials still stand
 		var additiveMat = kv.TryGetValue( "$additive", out var addv ) && addv.Trim() is not ("" or "0");
 		// still good if it's from this version, from the file GMod uses, and none of its textures has gone missing
@@ -360,7 +363,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		}
 		else
 		{
-			sb.AppendLine( $"\tshader \"{(prop ? PropShader : "standard.vfx")}\"" );
+			sb.AppendLine( "\tshader \"standard.vfx\"" );
 			var selfIllum = Flag( "$selfillum" );
 			// as in Source: when the base texture's alpha is a self-illumination or envmap mask it is not opacity
 			var alphaIsMask = selfIllum || Flag( "$basealphaenvmapmask" );
@@ -378,7 +381,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			// x mask. That is s&box's self-illumination with no albedo factor: the reflection (at the nearest cubemap's average
 			// colour) becomes the self-illum texture. A material that already self-illuminates gets it folded into its colour.
 			var envRefl = !alphaTest && !translucent && kv.ContainsKey( "$envmap" ) ? EnvTexture( shader, kv, !selfIllum ) : null;
-			Line( sb, "TextureColor", (selfIllum ? envRefl : null) ?? Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
+			Line( sb, "TextureColor", (selfIllum ? envRefl : null) ?? (prop && !selfIllum ? PropTexture( kv ) : null) ?? Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
 			// $detailblendmode 5 adds the detail texture on top of the lit surface, unlit (TextureCombinePostLighting)
 			if ( glowDetail && !selfIllum && GlowDetail( kv, envRefl ) is { } glow )
 			{
@@ -393,10 +396,8 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 				Line( sb, "g_flSelfIllumAlbedoFactor", "0" );
 			}
 			if ( (Tex( "$bumpmap", "", true ) ?? Tex( "$normalmap", "", true )) is { } n ) Line( sb, "TextureNormal", n );
-			else if ( prop ) Line( sb, "TextureNormal", "materials/default/default_normal.tga" );
 			// s&box takes opacity from a separate translucency texture, not the color alpha
 			if ( (alphaTest || translucentFeature) && Tex( "$basetexture", "_trans", alphaAsMask: true ) is { } trans ) Line( sb, "TextureTranslucency", trans );
-			else if ( prop ) Line( sb, "TextureTranslucency", "materials/default/default_trans.tga" );
 			if ( selfIllum )
 			{
 				sb.AppendLine( "\tF_SELF_ILLUM 1" );
@@ -415,7 +416,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			}
 			// Source has no roughness: shiny ($envmap) materials get a smoother surface than matte ones
 			var shiny = kv.ContainsKey( "$envmap" );
-			if ( !prop ) Line( sb, "TextureRoughness", shiny ? "[0.350000 0.350000 0.350000 0.000000]" : "[0.850000 0.850000 0.850000 0.000000]" );
+			Line( sb, "TextureRoughness", prop ? "[1.000000 1.000000 1.000000 0.000000]" : shiny ? "[0.350000 0.350000 0.350000 0.000000]" : "[0.850000 0.850000 0.850000 0.000000]" );
 			if ( kv.TryGetValue( "$color", out var col ) || kv.TryGetValue( "$color2", out col ) ) Line( sb, "g_vColorTint", ColorVec( col ) );
 			if ( kv.TryGetValue( "$alpha", out var a ) && float.TryParse( a, CultureInfo.InvariantCulture, out var av ) && av < 1 )
 			{
@@ -647,7 +648,26 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	}
 
 	/// <summary>Writes a VTF as .tga under the project's Assets, returns its project path (or null when missing).</summary>
-	string? Texture( string source, string suffix, bool normal, bool alphaAsMask )
+	/// <summary>A prop's colour texture without the light s&box's reflection adds to it (PropShine).</summary>
+	string? PropTexture( Dictionary<string, string> kv )
+	{
+		if ( !kv.TryGetValue( "$basetexture", out var source ) || source.Length == 0 ) return null;
+		// the tint multiplies the texture but not the reflection
+		var tint = new Vector3( 1 );
+		if ( kv.TryGetValue( "$color", out var col ) || kv.TryGetValue( "$color2", out col ) )
+		{
+			var n = Regex.Matches( ColorVec( col ), @"\d*\.\d+" ).Select( m => float.Parse( m.Value, CultureInfo.InvariantCulture ) ).ToList();
+			tint = new Vector3( FromSrgb( n[0] ), FromSrgb( n[1] ), FromSrgb( n[2] ) );
+		}
+		var less = new Vector3( PropShine ) / Vector3.Max( tint, new Vector3( PropShine ) );
+		var suffix = tint == Vector3.One ? "_prop" : string.Create( CultureInfo.InvariantCulture, $"_prop_{less.X:0.###}_{less.Y:0.###}_{less.Z:0.###}" ).Replace( '.', 'p' );
+		return Texture( source, suffix, false, false, less );
+	}
+
+	static float FromSrgb( float v ) => v <= 0.04045f ? v / 12.92f : MathF.Pow( (v + 0.055f) / 1.055f, 2.4f );
+	static float ToSrgb( float v ) => v <= 0.0031308f ? v * 12.92f : 1.055f * MathF.Pow( v, 1 / 2.4f ) - 0.055f;
+
+	string? Texture( string source, string suffix, bool normal, bool alphaAsMask, Vector3 less = default )
 	{
 		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( source ), @"^materials/", "" ), ".vtf" );
 		var stem = vtf[..^4];
@@ -670,6 +690,14 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			{
 				rgba = (byte[])rgba.Clone();
 				for ( var i = 0; i < rgba.Length; i += 4 ) { rgba[i + 1] = (byte)(255 - rgba[i + 1]); rgba[i + 3] = 255; }
+			}
+			else if ( less != default )
+			{
+				rgba = (byte[])rgba.Clone();
+				var table = new byte[3][];
+				for ( var c = 0; c < 3; c++ )
+					table[c] = Enumerable.Range( 0, 256 ).Select( v => (byte)MathF.Round( ToSrgb( MathF.Max( 0, FromSrgb( v / 255f ) - less[c] ) ) * 255 ) ).ToArray();
+				for ( var i = 0; i < rgba.Length; i++ ) if ( i % 4 != 3 ) rgba[i] = table[i % 4][rgba[i]];
 			}
 			Vtf.WriteTga( outPath, img.Width, img.Height, rgba, !normal && !alphaAsMask && img.HasAlpha );
 			TexturesWritten++;

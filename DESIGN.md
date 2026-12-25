@@ -285,18 +285,21 @@ The map maker's own GMod screenshots were compared with s&box ones from the same
   the lamp with those that face away. Props in the middle of each other share a grid when their light is alike. A prop keeps
   one cube when that looks the same, or when the grid would light the players inside its box wrong.
 
-## v137 (2026-12-25): props without s&box's shine, solid stand-in rooms, steam
+## v137 (2026-12-25, never released) and v138 (2026-12-25): GMod's shine on props, steam, the hangar door
 
-- **Props have their own shader** (`src/sbox/mapporter_prop.shader`). `standard` puts a reflection of the surroundings on every
-  material. Source's VertexLitGeneric only has its `$envmap`, which MapPorter already writes into the glow texture, so props had it
-  twice and dark ones turned grey: in one dark room a prop was three times as bright as in GMod. The shader takes the same
-  names in a `.vmat` as `standard` and switches specular light off. See-through materials with an `$envmap` stay on `standard`,
-  as do world surfaces.
+- **Props have no shine of their own in Source.** VertexLitGeneric only has its `$envmap`, which MapPorter writes into the glow
+  texture. s&box's `standard` shader also reflects 4% of the surroundings on every material, evened out to the light on the
+  surface, so a dark prop could be three times as bright as in GMod. No setting turns that off (`generic` is an alias of `standard`).
+  At full roughness it is a nearly constant 0.012 to 0.02 of the light, so props get roughness 1 and a colour texture that is
+  0.016 darker (`PropShine`, `_prop.tga`). The sum is GMod's picture. See-through materials with an `$envmap` keep the old look.
+  v137 used a shader of its own for this. That gave the same picture without s&box's own material settings.
 - **The v136 effects script never loaded.** s&box's script reader (Breen) takes only literals and the script's own constants in a
   `const`, so `float.MaxValue` stopped the whole file and with it all rain, shakes and messages. A normal C# compiler accepts it:
   check scripts with `ScriptSystem.LoadFiles` from s&box's own assemblies before a release.
-- **A stand-in for a whole room doesn't fade** (`MpPrtFadeBrush.Solid`). GMod fades it, but a see-through room shows the wrong
-  things behind it. The real room stays until 90% of the fade distance, then the solid stand-in covers it. Flat panes still fade.
+- **A force field across a hangar door vanished while the hangar's stand-in faded.** s&box draws see-through things in order of
+  the nearest corner of their boxes. The stand-in room's box reaches past the door's, so it was drawn over it. What is see-through
+  within 64 units of a stand-in is tagged `before_standin`, and `MpPrtFadeBrush.KeepInFront` scales it towards the eye (3% at
+  most) while the stand-in fades. That changes the order but not the picture.
 - **A window's areaportal closes by the distance to its stand-in**, because in Source the window takes over that brush's model. It
   used the portal's own opening, so from some sides the real room went away while its stand-in was still faint.
 - **`env_laser` without a render mode is at full brightness**: Source ignores `renderamt` then.

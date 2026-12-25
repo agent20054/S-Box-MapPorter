@@ -197,6 +197,8 @@ static class Baker
 		var gmLight = opt.GmodLighting ? new GmodLighting( bsp, world ) : null;
 		// where s&box looks up the light of each moving object (its box's centre), kept clear of the props' own light volumes
 		var moverCentres = new List<Vector3>();
+		// doors and buttons that take their own lightmap along
+		var bakedMovers = new List<BakedMover>();
 		// room thresholds: doors, lifts and areaportals, where a fine probe volume goes
 		var thresholdBoxes = new List<(Vector3 Mins, Vector3 Maxs, string Class)>();
 		lightmapMeshes = gmLight is { HasData: true } ? [] : null;
@@ -1044,6 +1046,20 @@ static class Baker
 					{
 						var fp = fpolys.SelectMany( q => q.Points ).ToList();
 						moverCentres.Add( origin + (fp.Aggregate( Vector3.Min ) + fp.Aggregate( Vector3.Max )) / 2 );
+						// a sliding door or a button keeps the lightmap it has in GMod
+						var type = behaviour?["__type"]?.GetValue<string>();
+						if ( type is "MpPrtMover" or "MpPrtButton" && !rides )
+						{
+							Vector3 from = Vector3.Zero, to = Vector3.Zero;
+							if ( type == "MpPrtMover" )
+							{
+								var way = Vector3.Normalize( ParseVec( behaviour!["MoveDirection"]!.GetValue<string>().Replace( ',', ' ' ) ) ) * behaviour["Distance"]!.GetValue<float>();
+								// a door is closed in the map, a func_movelinear is where it starts
+								var placed = behaviour["PlacedClosed"]!.GetValue<bool>() ? 0 : behaviour["StartPosition"]!.GetValue<float>();
+								from = way * -placed; to = way * (1 - placed);
+							}
+							bakedMovers.Add( new BakedMover( origin, from, to, fpolys ) );
+						}
 					}
 					if ( vis is not null ) { AddChild( go, vis ); drawnFaces = fpolys; }
 				}
@@ -1600,6 +1616,7 @@ static class Baker
 					var half = Vector3.Max( ext / 2 + new Vector3( 48 ), new Vector3( 64 ) );
 					thr.Add( (c - half, c + half) );
 				}
+				if ( gmLight is not null ) propGrids.AddRange( MoverGrids( bakedMovers, moverCentres, gmLight, world, w ) );
 				var blocks = AmbientProbes.Write( leafAmb, direct, world, playMin, playMax, ambPath, w, thresholds: thr, props: propGrids );
 				var ambStamp = blocks is null ? "" : Convert.ToHexString( System.IO.Hashing.XxHash64.Hash( File.ReadAllBytes( ambPath ) ) );
 				var bi = 0;
@@ -1911,7 +1928,7 @@ static class Baker
 	}
 
 	// a prop's own light goes before the light of the room, which has priorities up to 9; big props' grids are in between
-	const int PropPriority = 10000;
+	const int PropPriority = 10000, MoverPriority = PropPriority - 1;
 
 	/// <summary>Big props that share a box and a light: where the middle of each is drawn with its light as one ambient cube,
 	/// their box, and the lighting origin and leaf ambient of the first.</summary>
@@ -1958,13 +1975,117 @@ static class Baker
 				if ( AmbientProbes.Difference( grid, plain ) > Same && AmbientProbes.Difference( grid, n, p.Mins, p.Maxs, others, leaf, direct ) <= Wrong )
 				{
 					used.Add( p );
-					grids.Add( new AmbientProbes.PropGrid( p.Mins, p.Maxs, n, grid, PropPriority - used.Count ) );
+					grids.Add( new AmbientProbes.PropGrid( p.Mins, p.Maxs, n, grid, MoverPriority - used.Count ) );
 					continue;
 				}
 			}
 			foreach ( var (centre, cube) in p.Props ) single.Add( ("dynamic_prop_light", centre, cube) );
 		}
 		log( $"  {used.Sum( u => u.Props.Count )} of {count} big props lit by {grids.Count} probe grids of their own ({grids.Sum( g => g.N * g.N * g.N ):n0} probes)" );
+		return grids;
+	}
+
+	/// <summary>A sliding brush entity: its place in the map, how far it goes from there, and its faces relative to that place.</summary>
+	sealed record BakedMover( Vector3 Origin, Vector3 From, Vector3 To, List<Poly> Faces );
+
+	/// <summary>In GMod a brush that moves keeps the lightmap vrad gave it where it stood in the map. s&box can't draw a
+	/// lightmap on something that moves, so each side's lightmap goes into a probe grid for that one object: a probe's six
+	/// directions hold the light of the faces looking that way, nearest the probe.
+	/// <para>s&box gives an object the volume around its middle. The grid is a sheet through the middle, only a tenth of a unit
+	/// thick and as long as the way it moves, so it stays with the door and people walking through the doorway don't get the
+	/// door's light. Reading beside the sheet gives the light at its edge, and nothing is lost by it: the two big sides of a
+	/// door are different directions of the same probes.</para></summary>
+	static List<AmbientProbes.PropGrid> MoverGrids( List<BakedMover> movers, List<Vector3> centres, GmodLighting gm, BspWorld world, Action<string> log )
+	{
+		const float Thin = 0.05f, Luxel = 16, Step = 32;
+		const int Most = 24;
+		var grids = new List<AmbientProbes.PropGrid>();
+		var shared = 0;
+		double off = 0, total = 0;
+		foreach ( var m in movers )
+		{
+			// the lightmap as points of light
+			var lit = new List<(Vector3 P, Vector3 N, Vector3 Light, float Area)>();
+			Vector3 mins = new( float.MaxValue ), maxs = new( float.MinValue );
+			foreach ( var f in m.Faces )
+			{
+				foreach ( var p in f.Points ) { mins = Vector3.Min( mins, m.Origin + p ); maxs = Vector3.Max( maxs, m.Origin + p ); }
+				if ( !gm.Has( f.LightFace ) ) continue;
+				var n = world.Planes[world.Faces[f.LightFace].Plane].Normal;
+				var baked = f.UvPoints ?? f.Points; // where the face is in the .bsp
+				for ( var i = 1; i + 1 < f.Points.Count; i++ )
+				{
+					Vector3 a = f.Points[i] - f.Points[0], b = f.Points[i + 1] - f.Points[0], la = baked[i] - baked[0], lb = baked[i + 1] - baked[0];
+					var parts = Math.Clamp( (int)MathF.Ceiling( MathF.Max( a.Length(), b.Length() ) / Luxel ), 1, 64 );
+					var area = Vector3.Cross( a, b ).Length() / 2 / (parts * parts);
+					for ( var x = 0; x < parts; x++ )
+						for ( var y = 0; x + y < parts; y++ )
+							for ( var half = 0; half < (x + y + 1 < parts ? 2 : 1); half++ )
+							{
+								float u = (x + (half + 1) / 3f) / parts, v = (y + (half + 1) / 3f) / parts;
+								lit.Add( (m.Origin + f.Points[0] + a * u + b * v, n, gm.Sample( f.LightFace, baked[0] + la * u + lb * v ), area) );
+							}
+				}
+			}
+			if ( lit.Count == 0 ) continue;
+
+			// the sheet: thin across the door, where it doesn't move
+			var size = maxs - mins;
+			var way = m.To - m.From;
+			var thin = Enumerable.Range( 0, 3 ).Where( k => MathF.Abs( way[k] ) < 0.001f ).OrderBy( k => size[k] ).Cast<int?>().FirstOrDefault();
+			if ( thin is not { } across ) continue;
+			Vector3 lo = Vector3.Min( mins + Vector3.Min( m.From, m.To ), mins ), hi = Vector3.Max( maxs + Vector3.Max( m.From, m.To ), maxs );
+			var middle = (mins + maxs) / 2;
+			lo[across] = middle[across] - Thin; hi[across] = middle[across] + Thin;
+			for ( var k = 0; k < 3; k++ ) if ( hi[k] - lo[k] < 2 * Thin ) { lo[k] = middle[k] - Thin; hi[k] = middle[k] + Thin; }
+			// something else that moves is centred in the sheet: it would take this door's light
+			if ( centres.Any( c => (c - middle).Length() > 0.01f && Vector3.Clamp( c, lo, hi ) == c ) || centres.Count( c => (c - middle).Length() <= 0.01f ) > 1 ) { shared++; continue; }
+
+			var span = hi - lo;
+			var cells = (int)Math.Clamp( MathF.Ceiling( MathF.Max( span.X, MathF.Max( span.Y, span.Z ) ) / Step ), 2, Most );
+			var step = span / cells;
+			// what goes further than its own length has the same light all along its way
+			var along = Vector3.One;
+			for ( var k = 0; k < 3; k++ ) if ( k == across || MathF.Abs( way[k] ) > 1.5f * size[k] ) along[k] = 0;
+			var cube = new Vector3[cells * cells * cells * 6];
+			var one = new Vector3[6];
+			for ( var c = 0; c < cells * cells * cells; c++ )
+			{
+				Span<int> at = [c % cells, c / cells % cells, c / (cells * cells)];
+				if ( at[across] > 0 )
+				{
+					// the same light all through the sheet
+					at[across] = 0;
+					Array.Copy( cube, ((at[2] * cells + at[1]) * cells + at[0]) * 6, cube, c * 6, 6 );
+					continue;
+				}
+				var probe = Vector3.Clamp( lo + new Vector3( at[0] + 0.5f, at[1] + 0.5f, at[2] + 0.5f ) * step, mins, maxs );
+				var all = Vector3.Zero; var allWeight = 0f;
+				Span<float> weights = stackalloc float[6];
+				Array.Clear( one );
+				foreach ( var s in lit )
+				{
+					var d = (s.P - probe) * along / Vector3.Max( step, new Vector3( Luxel ) );
+					var near = 1 / (1 + d.LengthSquared());
+					near *= near; near *= near * s.Area;
+					all += s.Light * near; allWeight += near;
+					for ( var k = 0; k < 3; k++ )
+					{
+						var face = s.N[k] > 0 ? k : k + 3;
+						one[face] += s.Light * (near * s.N[k] * s.N[k]); weights[face] += near * s.N[k] * s.N[k];
+					}
+				}
+				// a side without faces is never seen
+				for ( var f = 0; f < 6; f++ ) cube[c * 6 + f] = weights[f] > 1e-9f ? one[f] / weights[f] : all / allWeight;
+			}
+			grids.Add( new AmbientProbes.PropGrid( lo, hi, cells, cube, MoverPriority ) );
+			foreach ( var s in lit )
+			{
+				off += s.Area * AmbientProbes.Difference( cube, cells, (s.P - lo) / span, s.N, s.Light );
+				total += s.Area;
+			}
+		}
+		if ( movers.Count > 0 ) log( $"  {grids.Count} doors and buttons keep their own lightmap ({grids.Sum( g => g.N * g.N * g.N ):n0} probes, average difference {255 * off / Math.Max( total, 1 ):0.0} of 255)" + (shared > 0 ? $", {shared} have something else moving through their middle and take the room's light" : "") );
 		return grids;
 	}
 

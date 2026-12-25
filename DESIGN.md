@@ -316,3 +316,20 @@ The map maker's own GMod screenshots were compared with s&box ones from the same
   lamps in a dark room. It now uses the average of the squares (`Vtf.CubeSquares`).
 - **The map's workshop screenshot 6 shows an older reactor core**: no fins under the top and no upright seams on the ball. It isn't
   a reference for that model. The lights of the current .bsp on the current model give what s&box shows.
+
+## v140 (2026-12-25): doors keep their own lightmap
+
+- **A brush that moves keeps its lightmap in Source**, on every side, wherever it goes. MapPorter lit it like a model, from the
+  probes around it. For the main door (1056 units tall) those are 128 units apart, so its back got a grey mix of both rooms where
+  vrad baked a clear blue: light (0.010, 0.033, 0.049), probes (0.021, 0.027, 0.032). The front only looked right by luck.
+- **s&box can't draw a lightmap on something that moves**: a MeshComponent with one is static, and the renderer doesn't upload the
+  new place of static objects. So the lightmap goes into a probe grid for that one door (`MoverGrids`). A probe has six
+  directions, one per side of the door.
+- **The grid is a sheet 0.1 units thick** through the middle of the door, along the way it moves. s&box lights an object by the
+  volume its middle is in. The door never leaves the sheet, and somebody walking through the open doorway is practically never in it.
+  Moving a volume with the door would work too, but every change to a volume makes s&box choose the volumes of all objects again.
+- While a door is open its light is read at its new place, so the pattern shifts by as much as the door moved. What moves further than
+  1.5 times its own length has one light along that way.
+- vrad gives a face whose samples are all inside solid a flat grey (128, 128, 128). GMod draws that too, so some small doors are
+  brighter or darker than the room, as in GMod.
+- Not done: lifts and trains, rotating doors, and brushes parented to something else still take the light of the room.

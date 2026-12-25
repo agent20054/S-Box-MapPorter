@@ -238,6 +238,15 @@ static class AmbientProbes
 		return sum;
 	}
 
+	/// <summary>How far a grid's light at a point (0..1 across it) is from the light a surface there should have, as seen on screen.</summary>
+	public static float Difference( Vector3[] cube, int n, Vector3 p, Vector3 normal, Vector3 light )
+	{
+		var sum = Vector3.Zero;
+		for ( var k = 0; k < 3; k++ ) sum += At( cube, n, p, normal[k] > 0 ? k : k + 3 ) * (normal[k] * normal[k]);
+		var d = Vector3.Abs( Display( sum ) - Display( light ) );
+		return (d.X + d.Y + d.Z) / 3;
+	}
+
 	/// <summary>The light a probe grid gives at a point (0..1 across it), as the graphics card blends it.</summary>
 	static Vector3 At( Vector3[] cube, int n, Vector3 p, int face )
 	{

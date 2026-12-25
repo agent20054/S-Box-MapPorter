@@ -149,7 +149,8 @@ public class MpPrtRain : Component
 	float left;
 	// for each square of the volume: where rain starts (Dry: under a roof), where it lands, and when and from which height
 	// that was looked at
-	const float Dry = float.MaxValue;
+	// (a plain number: s&box's script reader takes only literals in a const)
+	const float Dry = 1000000000f;
 	float cell;
 	int across, along;
 	float[] starts, lands, looked, heights;

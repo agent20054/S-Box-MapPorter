@@ -780,7 +780,9 @@ static class Baker
 						var tgt = K( "LaserTarget" );
 						var te = ents.FirstOrDefault( x => x.TryGetValue( "targetname", out var t ) && t.Count > 0 && t[0].Equals( tgt, StringComparison.OrdinalIgnoreCase ) );
 						end = te is not null && te.TryGetValue( "origin", out var to ) ? ParseVec( to[0] ) : origin + AngleForward( ang ) * 512;
-						w0 = w1 = SN( "width", 2 ); bright = amt; beamTex = K( "texture" ) ?? "sprites/laserbeam.vmt";
+						// an entity's "renderamt" only counts with a render mode (C_BaseEntity::ComputeFxBlend): without one the beam is at
+						// full brightness
+						w0 = w1 = SN( "width", 2 ); bright = SN( "rendermode", 0 ) == 0 ? 1 : amt; beamTex = K( "texture" ) ?? "sprites/laserbeam.vmt";
 					}
 					var tex = mats.SpriteTexture( beamTex, true );
 					var c0 = col * bright * hdr;
@@ -809,6 +811,36 @@ static class Baker
 					AddChild( entGo, rgo );
 					if ( K( "parentname" ) is { Length: > 0 } spp ) parented.Add( (rgo, spp, origin) );
 				}
+				continue;
+			}
+			if ( cls == "env_steam" && (K( "type" ) ?? "0") == "0" && mats.SpriteTexture( "particle/particle_smokegrenade", false ) is { } puff )
+			{
+				// a jet of steam (C_SteamJet): puffs that leave along the entity's forward axis, spread sideways, turn, grow from
+				// StartSize to EndSize and fade in and out again (a sine) by the time they have gone JetLength
+				float SN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+				JsonNode Between( float a, float b ) => new JsonObject { ["Type"] = "Range", ["Evaluation"] = "Seed", ["Constants"] = $"{F( a )},{F( b )},0,0" };
+				JsonNode OverLife( Func<float, float> at, float top ) => new JsonObject { ["Type"] = "Curve", ["Evaluation"] = "Life", ["CurveA"] = new JsonObject { ["rangey"] = $"0,{F( top )}",
+					["frames"] = new JsonArray( Enumerable.Range( 0, 9 ).Select( i => (JsonNode)new JsonObject { ["x"] = i / 8f, ["y"] = at( i / 8f ) / top, ["in"] = 0, ["out"] = 0, ["mode"] = "Linear" } ).ToArray() ) } };
+				var speed = SN( "Speed", 120 ); var spread = SN( "SpreadSpeed", 15 ); var roll = SN( "rollspeed", 8 ); var rate = SN( "Rate", 26 );
+				float from = SN( "StartSize", 10 ), to = SN( "EndSize", 25 ), life = SN( "JetLength", 80 ) / MathF.Max( speed, 1 ), biggest = MathF.Max( from, MathF.Max( to, 0.01f ) );
+				var tint = ParseVec( K( "rendercolor" ) ?? "255 255 255" ) / 255f;
+				var solid = Math.Clamp( SN( "renderamt", 255 ) / 255f, 0.001f, 1 );
+				if ( life <= 0 || rate <= 0 ) continue;
+				var steam = GameObject( name, origin, FromAngles( ang.X, ang.Y, ang.Z ) );
+				AddComponent( steam, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", (int)Math.Clamp( rate * life * 1.5f, 10, 1000 )), ("Lifetime", life), ("LocalSpace", 1),
+					("InitialVelocity", new JsonObject { ["X"] = Between( speed, speed ), ["Y"] = Between( -spread, spread ), ["Z"] = Between( -spread, spread ) }), ("StartVelocity", 0),
+					("ApplyColor", true), ("ApplyAlpha", true), ("Alpha", OverLife( t => solid * MathF.Sin( t * MathF.PI ), solid )), ("Tint", $"{F( tint.X )},{F( tint.Y )},{F( tint.Z )},1"),
+					("ApplyShape", true), ("InitialScale", 1), ("Scale", OverLife( t => from + (to - from) * t, biggest )),
+					("ApplyRotation", true), ("InitialRoll", Between( 0, 360 )), ("AngularVelocity", new JsonObject { ["X"] = 0, ["Y"] = 0, ["Z"] = Between( -roll, roll ) }), ("Collision", false) ) );
+				AddComponent( steam, Component( "Sandbox.ParticleBoxEmitter", ("Loop", true), ("Duration", 10), ("Burst", 0), ("Rate", rate), ("Size", "0,0,0") ) );
+				// spawnflag 1: emissive, not lit by the room
+				AddComponent( steam, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( puff.Png )), ("Scale", 1), ("Additive", false), ("Lighting", ((int)SN( "spawnflags", 0 ) & 1) == 0),
+					("Shadows", false), ("Opaque", false), ("FogStrength", 1) ) );
+				if ( (K( "targetname" ) ?? "") != "" || K( "InitialState" ) == "0" )
+					AddComponent( steam, Component( "MpPrtRenderToggle", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", K( "InitialState" ) != "0") ) );
+				AddChild( entGo, steam );
+				if ( K( "parentname" ) is { Length: > 0 } steamParent ) parented.Add( (steam, steamParent, origin) );
+				particleCount++;
 				continue;
 			}
 			if ( cls == "func_useableladder" )
@@ -1037,8 +1069,9 @@ static class Baker
 					behaviour = Component( "MpPrtBrush", ("TargetName", K( "targetname" ) ?? ""), ("StartDisabled", K( "StartDisabled" ) == "1" || (cls == "func_wall_toggle" && ((int.TryParse( K( "spawnflags" ), out var wtf ) ? wtf : 0) & 1) != 0)) );
 				if ( behaviour is not null ) { AddComponent( go, behaviour ); behaviours++; }
 				if ( K( "targetname" ) is { Length: > 0 } fwName && fadeWindows.TryGetValue( fwName, out var fw ) )
-					AddComponent( go, Component( "MpPrtFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit) ) );
-				if ( K( "targetname" ) is { Length: > 0 } fadeName && fadeWindows.ContainsKey( fadeName ) ) fading.Add( go );
+					AddComponent( go, Component( "MpPrtFadeBrush", ("FadeStart", fw.Start), ("FadeEnd", fw.End), ("TranslucencyLimit", fw.Limit),
+						("TargetName", fwName), ("Solid", StandsForRoom( world, mi )) ) );
+				if ( K( "targetname" ) is { Length: > 0 } fadeName && fadeWindows.ContainsKey( fadeName ) && !StandsForRoom( world, mi ) ) fading.Add( go );
 				if ( K( "parentname" ) is { Length: > 0 } parent ) parented.Add( (go, parent, origin) );
 				if ( K( "targetname" ) is { Length: > 0 } tname2 ) named[tname2] = (go, origin);
 				AddChild( entGo, go );
@@ -1592,7 +1625,8 @@ static class Baker
 				var pgo = GameObject( $"{cls} ({KV( "targetname" ) ?? key.ToString()})", Vector3.Zero, Quaternion.Identity );
 				AddComponent( pgo, Component( "MpPrtAreaPortal", ("TargetName", KV( "targetname" ) ?? ""), ("PortalKey", key), ("Door", window ? "" : KV( "target" ) ?? ""),
 					("StartOpen", window || KV( "StartOpen" ) != "0"),
-					("FadeDist", window && float.TryParse( KV( "FadeDist" ), Inv, out var fd ) ? fd : 0f) ) );
+					("FadeDist", window && float.TryParse( KV( "FadeDist" ), Inv, out var fd ) ? fd : 0f),
+					("Window", window ? KV( "target" ) ?? "" : "") ) );
 				AddChild( entGo, pgo );
 				portalCount++;
 			}
@@ -1805,6 +1839,14 @@ static class Baker
 		if ( K( "rendermode" ) is { } rm && rm != "0" && float.TryParse( K( "renderamt" ), Inv, out var ra ) ) a = ra;
 		if ( r >= 255 && g >= 255 && b >= 255 && a >= 255 ) return null;
 		return $"{F( r / 255 )},{F( g / 255 )},{F( b / 255 )},{F( a / 255 )}";
+	}
+
+	/// <summary>Whether a window's stand-in is a copy of the room behind it instead of a pane over the opening. Halfway through
+	/// its fade a see-through room shows the wrong things behind it, so a room changes over at once.</summary>
+	static bool StandsForRoom( BspWorld w, int model )
+	{
+		var size = w.Models[model].Maxs - w.Models[model].Mins;
+		return MathF.Min( size.X, MathF.Min( size.Y, size.Z ) ) > 64;
 	}
 
 	/// <summary>Gives every drawn mesh of a fading brush a copy in see-through materials, which MpPrtFadeBrush shows while the
@@ -2029,7 +2071,7 @@ static class Baker
 
 	static void WriteRuntimeCode( string projectRoot, Action<string> w )
 	{
-		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader" } )
+		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader", "mapporter_prop.shader" } )
 		{
 			using var res = typeof( Baker ).Assembly.GetManifestResourceStream( name );
 			if ( res is null ) continue;

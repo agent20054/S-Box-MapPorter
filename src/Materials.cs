@@ -138,6 +138,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		return path;
 	}
 
+	/// <summary>MapPorter's own shader for props, written into the project next to its scripts.</summary>
+	const string PropShader = "shaders/mapporter/mapporter_prop.shader";
+
 	/// <summary>Added to a material's name to get its see-through twin, for what fades or is drawn part transparent. s&box
 	/// fades a solid material by leaving out pixels (alpha to coverage); only a translucent one blends smoothly.</summary>
 	public const string BlendMark = "|blend";
@@ -147,7 +150,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		var source = Path.Combine( assetsRoot, vmat );
 		if ( vmat.StartsWith( "materials/tools/" ) || !File.Exists( source ) || IsSeeThrough( vmat ) ) return vmat;
 		var text = File.ReadAllText( source );
-		var shader = Regex.Match( text, "\tshader \"standard\\.vfx\"\r?\n" );
+		var shader = Regex.Match( text, "\tshader \"(standard\\.vfx|shaders/mapporter/[^\"]+)\"\r?\n" );
 		if ( !shader.Success ) return vmat;
 		text = text.Insert( shader.Index + shader.Length, "\tF_TRANSLUCENT 1\n" );
 		var target = vmat[..^".vmat".Length] + "_blend.vmat";
@@ -285,7 +288,11 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		// v15 only changed materials with values for some hardware only (">=DX90" blocks, "srgb?" keys), v16 only those with
 		// $basealphaenvmapmask, v17 only those with a glowing detail texture or $nofog
 		var glowDetail = kv.GetValueOrDefault( "$detailblendmode", "0" ).Trim() == "5" && kv.GetValueOrDefault( "$detail", "" ).Trim().Length > 0;
-		var Marker = $"// Converted from Source material by MapPorter (materials v{(glowDetail || Flag( "$nofog" ) ? 17 : Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
+		// v18 only changed what props wear: s&box's own shader puts a reflection of the surroundings on everything, where Source's
+		// VertexLitGeneric has only its $envmap, which is already in the glow texture. See-through props keep s&box's reflection,
+		// because theirs isn't written anywhere else.
+		var prop = shader == "vertexlitgeneric" && !(kv.ContainsKey( "$envmap" ) && kv.TryGetValue( "$translucent", out var glass ) && glass.Trim() is "1" or "true");
+		var Marker = $"// Converted from Source material by MapPorter (materials v{(prop ? 18 : glowDetail || Flag( "$nofog" ) ? 17 : Flag( "$basealphaenvmapmask" ) ? 16 : kv.ContainsKey( "mapporter_conditional" ) ? 15 : 14)})";
 		// v12 only changed $additive materials (they now also declare F_TRANSLUCENT), so v11 files of other materials still stand
 		var additiveMat = kv.TryGetValue( "$additive", out var addv ) && addv.Trim() is not ("" or "0");
 		// still good if it's from this version, from the file GMod uses, and none of its textures has gone missing
@@ -353,7 +360,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		}
 		else
 		{
-			sb.AppendLine( "\tshader \"standard.vfx\"" );
+			sb.AppendLine( $"\tshader \"{(prop ? PropShader : "standard.vfx")}\"" );
 			var selfIllum = Flag( "$selfillum" );
 			// as in Source: when the base texture's alpha is a self-illumination or envmap mask it is not opacity
 			var alphaIsMask = selfIllum || Flag( "$basealphaenvmapmask" );
@@ -386,8 +393,10 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 				Line( sb, "g_flSelfIllumAlbedoFactor", "0" );
 			}
 			if ( (Tex( "$bumpmap", "", true ) ?? Tex( "$normalmap", "", true )) is { } n ) Line( sb, "TextureNormal", n );
+			else if ( prop ) Line( sb, "TextureNormal", "materials/default/default_normal.tga" );
 			// s&box takes opacity from a separate translucency texture, not the color alpha
 			if ( (alphaTest || translucentFeature) && Tex( "$basetexture", "_trans", alphaAsMask: true ) is { } trans ) Line( sb, "TextureTranslucency", trans );
+			else if ( prop ) Line( sb, "TextureTranslucency", "materials/default/default_trans.tga" );
 			if ( selfIllum )
 			{
 				sb.AppendLine( "\tF_SELF_ILLUM 1" );
@@ -406,7 +415,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			}
 			// Source has no roughness: shiny ($envmap) materials get a smoother surface than matte ones
 			var shiny = kv.ContainsKey( "$envmap" );
-			Line( sb, "TextureRoughness", shiny ? "[0.350000 0.350000 0.350000 0.000000]" : "[0.850000 0.850000 0.850000 0.000000]" );
+			if ( !prop ) Line( sb, "TextureRoughness", shiny ? "[0.350000 0.350000 0.350000 0.000000]" : "[0.850000 0.850000 0.850000 0.000000]" );
 			if ( kv.TryGetValue( "$color", out var col ) || kv.TryGetValue( "$color2", out col ) ) Line( sb, "g_vColorTint", ColorVec( col ) );
 			if ( kv.TryGetValue( "$alpha", out var a ) && float.TryParse( a, CultureInfo.InvariantCulture, out var av ) && av < 1 )
 			{

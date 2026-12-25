@@ -284,3 +284,20 @@ The map maker's own GMod screenshots were compared with s&box ones from the same
   lamps at the lighting origin but lights each vertex from where it is. One cube for the whole model averaged the sides that face
   the lamp with those that face away. Props in the middle of each other share a grid when their light is alike. A prop keeps
   one cube when that looks the same, or when the grid would light the players inside its box wrong.
+
+## v137 (2026-12-25): props without s&box's shine, solid stand-in rooms, steam
+
+- **Props have their own shader** (`src/sbox/mapporter_prop.shader`). `standard` puts a reflection of the surroundings on every
+  material. Source's VertexLitGeneric only has its `$envmap`, which MapPorter already writes into the glow texture, so props had it
+  twice and dark ones turned grey: in one dark room a prop was three times as bright as in GMod. The shader takes the same
+  names in a `.vmat` as `standard` and switches specular light off. See-through materials with an `$envmap` stay on `standard`,
+  as do world surfaces.
+- **The v136 effects script never loaded.** s&box's script reader (Breen) takes only literals and the script's own constants in a
+  `const`, so `float.MaxValue` stopped the whole file and with it all rain, shakes and messages. A normal C# compiler accepts it:
+  check scripts with `ScriptSystem.LoadFiles` from s&box's own assemblies before a release.
+- **A stand-in for a whole room doesn't fade** (`MpPrtFadeBrush.Solid`). GMod fades it, but a see-through room shows the wrong
+  things behind it. The real room stays until 90% of the fade distance, then the solid stand-in covers it. Flat panes still fade.
+- **A window's areaportal closes by the distance to its stand-in**, because in Source the window takes over that brush's model. It
+  used the portal's own opening, so from some sides the real room went away while its stand-in was still faint.
+- **`env_laser` without a render mode is at full brightness**: Source ignores `renderamt` then.
+- **`env_steam`** (type 0) becomes a particle effect with the engine's own numbers.

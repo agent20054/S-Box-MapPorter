@@ -180,7 +180,7 @@ Check what `pack` would put in the `.gma`:
 - **Effects:** glows and light beams, ropes and cables that sway in the wind, screen shake, the sun's glow, falling snow, painted skies and particle
   systems made of sprites.
 
-Not everything has an equivalent yet. Steam, sparks, fire and embers are left out, and painted skies lose their
+Not everything has an equivalent yet. Sparks, fire and embers are left out, and painted skies lose their
 stars and sunset colours. Each conversion ends with a list called "Entities not converted yet". Lua scripts and gamemodes
 aren't converted either. When a map's button runs Lua that only sends inputs to other entities, MapPorter connects the button
 to them directly, but conditions in the script, such as "admins only", are lost.

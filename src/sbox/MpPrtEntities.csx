@@ -1504,12 +1504,16 @@ public class MpPrtColorCorrection : MpPrtEntity
 
 /// <summary>A func_areaportalwindow's window brush: a cheap stand-in for the room behind it. As in Source
 /// (C_FuncAreaPortalWindow::GetDistanceBlend) its opacity follows the distance to it: TranslucencyLimit up to FadeStart,
-/// rising to fully solid at FadeEnd. At zero it isn't drawn at all.</summary>
+/// rising to fully solid at FadeEnd. At zero it isn't drawn at all. A stand-in for a whole room doesn't fade: the room itself
+/// is there until just before FadeEnd, and then the solid stand-in takes its place.</summary>
 public class MpPrtFadeBrush : Component
 {
 	[Property] public float FadeStart { get; set; } = 128;
 	[Property] public float FadeEnd { get; set; } = 512;
 	[Property] public float TranslucencyLimit { get; set; } = 0;
+	[Property] public bool Solid { get; set; } = false;
+	/// <summary>The brush's own name, which the window's areaportal has as its target.</summary>
+	[Property] public string TargetName { get; set; } = "";
 	float alpha = -1;
 	List<MeshComponent> drawn;
 	List<Color> tints;
@@ -1534,7 +1538,17 @@ public class MpPrtFadeBrush : Component
 		}
 	}
 
-	protected override void OnUpdate()
+	/// <summary>How far the eye is from the brush. In Source the window takes over its brush's model, so the areaportal closes by
+	/// this same distance (CFuncAreaPortalWindow::UpdateVisibility): the room is hidden exactly when its stand-in is solid.</summary>
+	public float Distance( Vector3 eye )
+	{
+		Look();
+		BBox b = box.Translate( GameObject.WorldPosition );
+		Vector3 p = new Vector3( Math.Clamp( eye.x, b.Mins.x, b.Maxs.x ), Math.Clamp( eye.y, b.Mins.y, b.Maxs.y ), Math.Clamp( eye.z, b.Mins.z, b.Maxs.z ) );
+		return eye.Distance( p );
+	}
+
+	void Look()
 	{
 		if ( drawn == null )
 		{
@@ -1549,14 +1563,17 @@ public class MpPrtFadeBrush : Component
 					if ( m.GameObject.Name == "fade_blend" ) hasBlend = true;
 				}
 		}
+	}
+
+	protected override void OnUpdate()
+	{
 		CameraComponent cam = Scene.Camera;
 		if ( cam == null ) return;
-		BBox b = box.Translate( GameObject.WorldPosition );
 		Vector3 c = cam.WorldPosition;
-		Vector3 p = new Vector3( Math.Clamp( c.x, b.Mins.x, b.Maxs.x ), Math.Clamp( c.y, b.Mins.y, b.Maxs.y ), Math.Clamp( c.z, b.Mins.z, b.Maxs.z ) );
-		float d = c.Distance( p );
+		float d = Distance( c );
 		float a = FadeEnd > FadeStart ? TranslucencyLimit + (d - FadeStart) / (FadeEnd - FadeStart) * (1 - TranslucencyLimit) : (d >= FadeEnd ? 1 : TranslucencyLimit);
 		a = Math.Clamp( a, Math.Clamp( TranslucencyLimit, 0, 1 ), 1 );
+		if ( Solid ) a = a > 0.9f ? 1 : 0;
 		Nearer( c, a > 0.002f );
 		if ( a == alpha || (Math.Abs( a - alpha ) < 0.002f && a > 0 && a < 1) ) return;
 		alpha = a;
@@ -2059,6 +2076,7 @@ public class MpPrtRenderToggle : MpPrtEntity
 		on = v;
 		foreach ( SpriteRenderer r in GameObject.Components.GetAll<SpriteRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
 		foreach ( LineRenderer r in GameObject.Components.GetAll<LineRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
+		foreach ( ParticleEmitter r in GameObject.Components.GetAll<ParticleEmitter>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
 	}
 
 	public override void HandleInput( string input, string param, GameObject activator )
@@ -2120,6 +2138,9 @@ public class MpPrtAreaPortal : MpPrtEntity
 	[Property] public bool StartOpen { get; set; } = true;
 	/// <summary>func_areaportalwindow: the distance beyond which the window is solid and the portal closed (0 = not a window).</summary>
 	[Property] public float FadeDist { get; set; }
+	/// <summary>func_areaportalwindow: the name of the brush that stands in for the room behind it.</summary>
+	[Property] public string Window { get; set; } = "";
+	public MpPrtFadeBrush StandIn;
 
 	bool open;
 	bool started;
@@ -2262,6 +2283,9 @@ public class MpPrtVisibility : Component
 		pState = new int[pKey.Length];
 		for ( int i = 0; i < pKey.Length; i++ )
 			for ( int j = 0; j < portals.Count; j++ ) if ( portals[j].PortalKey == pKey[i] ) { pEnt[i] = portals[j]; break; }
+		foreach ( MpPrtFadeBrush f in Scene.GetAllComponents<MpPrtFadeBrush>() )
+			for ( int j = 0; j < portals.Count; j++ )
+				if ( portals[j].Window != "" && portals[j].Window.ToLower() == f.TargetName.ToLower() ) portals[j].StandIn = f;
 		List<int> leaves = new List<int>();
 		foreach ( GameObject g in root.Children )
 		{
@@ -2290,6 +2314,7 @@ public class MpPrtVisibility : Component
 		if ( ap == null ) return true;
 		if ( ap.FadeDist > 0 )
 		{
+			if ( ap.StandIn != null && ap.StandIn.IsValid ) return ap.StandIn.Distance( eye ) < ap.FadeDist;
 			Vector3 q = new Vector3( Math.Clamp( eye.x, pMin[index].x, pMax[index].x ), Math.Clamp( eye.y, pMin[index].y, pMax[index].y ), Math.Clamp( eye.z, pMin[index].z, pMax[index].z ) );
 			return eye.Distance( q ) < ap.FadeDist;
 		}

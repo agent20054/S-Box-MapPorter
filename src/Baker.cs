@@ -555,7 +555,7 @@ static class Baker
 						break;
 					case "path_track":
 						comp = Component( "MpPrtPathTrack", ("TargetName", K( "targetname" ) ?? ""), ("Next", K( "target" ) ?? ""), ("AltPath", K( "altpath" ) ?? ""),
-							("Speed", PN( "speed", 0 )), ("Disabled", (pflags & 1) != 0), ("FireOnce", (pflags & 2) != 0), ("Teleport", (pflags & 16) != 0),
+							("Speed", PN( "speed", 0 )), ("Disabled", (pflags & 1) != 0), ("FireOnce", (pflags & 2) != 0), ("Teleport", (pflags & 16) != 0), ("OrientationType", (int)PN( "orientationtype", 1 )),
 							("OnPass", Outputs( e, "OnPass" )), ("OnTeleport", Outputs( e, "OnTeleport" )) );
 						break;
 					case "logic_measure_movement":
@@ -1704,6 +1704,14 @@ static class Baker
 			var skyGo2 = GameObject( "2D Skybox", Vector3.Zero, Quaternion.Identity, "skybox" );
 			AddComponent( skyGo2, Component( "Sandbox.SkyBox2D", ("SkyMaterial", skyMat ?? "materials/skybox/skybox_day_01.vmat"), ("SkyIndirectLighting", lightmapMeshes is null), ("Tint", "1,1,1,1") ) );
 			skyRoots.Insert( 0, (JsonNode)skyGo2 );
+			// s&box draws that sky after the skybox's see-through pieces, and over them: a dome of it goes behind them
+			if ( skyMat is not null && SkyDome.Write( assets, skyMat ) is { } domeVmdl )
+			{
+				var dome = GameObject( "2D Skybox Dome", camOrigin, Quaternion.Identity );
+				dome["Scale"] = SkyDome.ObjectScale;
+				AddComponent( dome, Component( "Sandbox.ModelRenderer", ("Model", domeVmdl), ("RenderType", "Off"), ("Tint", "1,1,1,1") ) );
+				skyRoots.Insert( 1, (JsonNode)dome );
+			}
 			skyScene = new JsonObject
 			{
 				["__guid"] = Guid.NewGuid().ToString(),
@@ -1780,6 +1788,8 @@ static class Baker
 		foreach ( var f in fading ) AddBlendCopies( f.Go, mats );
 		if ( skyScene is not null )
 		{
+			// the spots of the skybox a player's view goes through: the playable map, scaled down
+			if ( playMin.X <= playMax.X ) SkyFar.Apply( (JsonArray)skyScene["GameObjects"]!, assets, mats, models, (camOrigin + playMin / skyScale, camOrigin + playMax / skyScale), w );
 			var skyScenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + "_skybox.scene" );
 			Directory.CreateDirectory( Path.GetDirectoryName( skyScenePath )! );
 			File.WriteAllText( skyScenePath, skyScene.ToJsonString( new JsonSerializerOptions { WriteIndented = false, TypeInfoResolver = CacheJson.Default } ) );
@@ -2186,6 +2196,13 @@ static class Baker
 					("MaxSpeed", MathF.Abs( N( "startspeed", 100 ) )),
 					("InitialSpeed", N( "speed", 0 )),
 					("Height", N( "height", 0 )),
+					("FixedOrientation", (flags & 16) != 0),
+					("NoPitch", (flags & 1) != 0),
+					("NoControl", (flags & 2) != 0),
+					("OrientationType", (int)N( "orientationtype", 1 )),
+					("VelocityType", (int)N( "velocitytype", 0 )),
+					("Wheels", N( "wheels", 0 )),
+					("Bank", N( "bank", 0 )),
 					("OnTrainStart", Outputs( e, "OnStart" )),
 					("OnNext", Outputs( e, "OnNext" )),
 					("StartSound", sounds.Get( K( "StartSound" ) )),

@@ -333,3 +333,25 @@ The map maker's own GMod screenshots were compared with s&box ones from the same
 - vrad gives a face whose samples are all inside solid a flat grey (128, 128, 128). GMod draws that too, so some small doors are
   brighter or darker than the room, as in GMod.
 - Not done: lifts and trains, rotating doors, and brushes parented to something else still take the light of the room.
+
+## v141 (2026-12-26): the sky behind a 3D skybox, and trains that turn
+
+- **See-through pieces of a 3D skybox were gone.** s&box draws a 3D skybox's solid things, then its see-through ones, and its 2D
+  sky last, wherever nothing solid wrote depth. A glow, skyline or cloud with only sky behind it was painted over: on
+  rp_republic_base the whole orange horizon and two of the three rings of city, on other maps fog cards and flying cars. Source draws
+  the 2D sky first. The skybox scene now has a dome with the same panorama around everything (`SkyDome`), a solid, fully self-lit
+  s&box material, so the see-through things blend over it. The scene keeps its SkyBox2D too, behind the dome.
+- `sky.vfx` can't be put on a mesh (it needs the sky's own constants), and `F_UNLIT` isn't a feature of `standard`.
+- **Far away lights were too bright.** GMod shows a distant surface from the small copies (mips) stored in its VTF, which Valve's
+  tools average as gamma values, so tiny lit windows on black fade with distance. s&box always makes its own mips, averaged as light,
+  and stays 2 to 3 times brighter. `SkyFar` works out for every surface of the 3D skybox which mip GMod shows from the nearest place a
+  player can see it from (texel density x distance, a 1920 wide view), and gives it a material made from that mip (`_far265`: 2.65
+  steps down), scaled to the mean of the two mips GMod mixes there. Nearer than one step nothing changes. Moving things are left
+  alone, and so is the map itself: anything a player can walk up to needs the full texture.
+- **Trains turn.** `MpPrtTrain` only moved. It now follows CFuncTrackTrain: the first corner's direction at the start, then toward the
+  path ahead or blending from corner to corner (`orientationtype`), pitch only without "No Pitch", bank, and speeds that blend between
+  corners (`velocitytype`). With "Fixed Orientation" (spawnflag 16, all the lifts) it never turns, as before. Corners set the speed only
+  when the train has "No User Control" (spawnflag 2), as in Source.
+- An open s&box editor reads a new texture the moment it's written, so writing the same rope texture a second time could fail and stop the
+  map (gm_vyten). PNGs that are already right aren't written again, and a busy file is tried again for 5 seconds. A map that fails now
+  also makes the command return 1.

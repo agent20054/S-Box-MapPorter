@@ -616,7 +616,15 @@ static class LightmapWriter
 			Chunk( "IDAT", z.ToArray() );
 		}
 		Chunk( "IEND", [] );
-		File.WriteAllBytes( path, ms.ToArray() );
+		// an open s&box editor reads a file the moment it changes: one that is still right stays as it is, and a busy one is tried again
+		var png = ms.ToArray();
+		for ( var attempt = 0; ; attempt++ )
+			try
+			{
+				if ( !File.Exists( path ) || !File.ReadAllBytes( path ).AsSpan().SequenceEqual( png ) ) File.WriteAllBytes( path, png );
+				return;
+			}
+			catch ( Exception e ) when ( attempt < 20 && e is (IOException or UnauthorizedAccessException) ) { Thread.Sleep( 250 ); }
 	}
 
 	static uint Crc( byte[] d )

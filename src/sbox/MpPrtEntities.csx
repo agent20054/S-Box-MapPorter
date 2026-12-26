@@ -1629,6 +1629,8 @@ public class MpPrtPathTrack : MpPrtEntity
 	[Property] public bool Disabled { get; set; } = false;
 	[Property] public bool FireOnce { get; set; } = false;
 	[Property] public bool Teleport { get; set; } = false;
+	/// <summary>Which way a train that blends its facing looks here: 0 fixed and 1 along the path, 2 the way this corner itself is turned.</summary>
+	[Property] public int OrientationType { get; set; } = 1;
 	[Property, TextArea] public string OnPass { get; set; } = "";
 	[Property, TextArea] public string OnTeleport { get; set; } = "";
 
@@ -1647,6 +1649,27 @@ public class MpPrtPathTrack : MpPrtEntity
 		foreach ( MpPrtPathTrack p in Scene.GetAllComponents<MpPrtPathTrack>() )
 			if ( p != this && p.NextNode() == this ) return p;
 		return null;
+	}
+
+	public MpPrtPathTrack Neighbour( bool forward ) { return forward ? NextNode() : PrevNode(); }
+
+	/// <summary>The way a train travelling the given way faces at this corner (Source's CPathTrack::GetOrientation).</summary>
+	public Angles Facing( bool forward )
+	{
+		if ( OrientationType == 2 ) return WorldRotation.Angles();
+		MpPrtPathTrack from = this;
+		MpPrtPathTrack to = Neighbour( forward );
+		if ( to == null ) { from = Neighbour( !forward ); to = this; }
+		if ( from == null ) return WorldRotation.Angles();
+		return AnglesOf( to.WorldPosition - from.WorldPosition );
+	}
+
+	/// <summary>The angles that look along a direction (Source's VectorAngles): straight up and down keep yaw 0.</summary>
+	public static Angles AnglesOf( Vector3 d )
+	{
+		if ( d.x == 0 && d.y == 0 ) return new Angles( d.z > 0 ? -90 : 90, 0, 0 );
+		float flat = MathF.Sqrt( d.x * d.x + d.y * d.y );
+		return new Angles( MathF.Atan2( -d.z, flat ) * 180 / MathF.PI, MathF.Atan2( d.y, d.x ) * 180 / MathF.PI, 0 );
 	}
 
 	public void Passed( GameObject train )
@@ -1668,13 +1691,28 @@ public class MpPrtPathTrack : MpPrtEntity
 	}
 }
 
-/// <summary>func_tanktrain / func_tracktrain: rides along its path_track chain, carrying everything parented to it (an elevator, a lift, a shuttle).</summary>
+/// <summary>func_tanktrain / func_tracktrain: rides along its path_track chain, carrying everything parented to it (an
+/// elevator, a lift, a shuttle), and turns to follow the path as Source's CFuncTrackTrain does.</summary>
 public class MpPrtTrain : MpPrtEntity
 {
 	[Property] public string FirstPath { get; set; } = "";
 	[Property] public float MaxSpeed { get; set; } = 100;
 	[Property] public float InitialSpeed { get; set; } = 0;
 	[Property] public float Height { get; set; } = 0;
+	/// <summary>Never turns ("Fixed Orientation").</summary>
+	[Property] public bool FixedOrientation { get; set; } = true;
+	/// <summary>Turns left and right only ("No Pitch").</summary>
+	[Property] public bool NoPitch { get; set; }
+	/// <summary>Nobody drives it: the corners it passes set its speed ("No User Control").</summary>
+	[Property] public bool NoControl { get; set; } = true;
+	/// <summary>How it turns: 0 only when placed, 1 toward the path ahead, 2 blending evenly from corner to corner, 3 the same with a soft start and end.</summary>
+	[Property] public int OrientationType { get; set; } = 1;
+	/// <summary>How its speed changes: 0 at each corner, 1 blending evenly from corner to corner, 2 the same with a soft start and end.</summary>
+	[Property] public int VelocityType { get; set; } = 0;
+	/// <summary>The distance between its wheels: how far ahead on the path it looks.</summary>
+	[Property] public float Wheels { get; set; } = 0;
+	/// <summary>How far it leans into turns, in degrees.</summary>
+	[Property] public float Bank { get; set; } = 0;
 	[Property, TextArea] public string OnTrainStart { get; set; } = "";
 	[Property, TextArea] public string OnNext { get; set; } = "";
 	[Property] public string StartSound { get; set; } = "";
@@ -1694,11 +1732,114 @@ public class MpPrtTrain : MpPrtEntity
 		current = FindEntity( Scene, FirstPath ) as MpPrtPathTrack;
 		if ( current == null ) return;
 		WorldPosition = current.WorldPosition + Vector3.Up * Height;
+		if ( !FixedOrientation )
+		{
+			Angles a = MpPrtPathTrack.AnglesOf( Ahead( current, current.WorldPosition, Wheels * WorldScale.x, true ) - current.WorldPosition );
+			if ( NoPitch ) a.pitch = 0;
+			WorldRotation = a.ToRotation();
+		}
 		goal = current.NextNode();
 		if ( goal == null ) goal = current;
 		speed = MathF.Abs( InitialSpeed );
 		forward = InitialSpeed >= 0;
 		if ( speed > 0 ) Begin();
+	}
+
+	/// <summary>The spot a distance ahead along the path; past the end of the line, straight on (Source's CPathTrack::LookAhead).</summary>
+	static Vector3 Ahead( MpPrtPathTrack node, Vector3 pos, float dist, bool fwd )
+	{
+		for ( int i = 0; i < 64 && dist > 0; i++ )
+		{
+			MpPrtPathTrack n = node.Neighbour( fwd );
+			if ( n == null )
+			{
+				MpPrtPathTrack p = node.Neighbour( !fwd );
+				return p == null ? pos : node.WorldPosition + (node.WorldPosition - p.WorldPosition).Normal * dist;
+			}
+			Vector3 d = n.WorldPosition - pos;
+			float length = d.Length;
+			if ( length > dist ) return pos + d * (dist / length);
+			dist -= length;
+			pos = n.WorldPosition;
+			node = n;
+		}
+		return pos;
+	}
+
+	static float AngleDistance( float to, float from )
+	{
+		float d = (to - from) % 360;
+		if ( d > 180 ) d -= 360;
+		if ( d < -180 ) d += 360;
+		return d;
+	}
+
+	static float Toward( float to, float from, float step ) { return Math.Clamp( AngleDistance( to, from ), -step, step ); }
+
+	/// <summary>How far along the stretch between the two corners it is, 0 to 1.</summary>
+	float Along( bool soft )
+	{
+		float length = (goal.WorldPosition - current.WorldPosition).Length;
+		if ( length <= 0 ) return 0;
+		float p = Math.Clamp( (WorldPosition - Vector3.Up * Height - current.WorldPosition).Length / length, 0, 1 );
+		return soft ? p * p * (3 - 2 * p) : p;
+	}
+
+	/// <summary>Source's UpdateTrainVelocity: between two corners the speed blends from one's to the other's.</summary>
+	void UpdateSpeed()
+	{
+		if ( VelocityType == 0 || goal == current ) return;
+		float from = current.Speed != 0 ? current.Speed : speed;
+		float to = goal.Speed != 0 ? goal.Speed : from;
+		float p = Along( VelocityType == 2 );
+		// from a corner without a speed of its own Source blends again from the present speed every tick (66 a second)
+		if ( current.Speed == 0 && to != from ) speed = to + (from - to) * MathF.Pow( 1 - p, Time.Delta * 66.67f );
+		else speed = from + (to - from) * p;
+	}
+
+	/// <summary>Source's UpdateTrainOrientation: toward the path ahead, or blending from corner to corner.</summary>
+	void Turn()
+	{
+		if ( FixedOrientation || OrientationType == 0 || Time.Delta <= 0 ) return;
+		Angles now = WorldRotation.Angles();
+		Angles want = now;
+		if ( OrientationType == 1 )
+		{
+			Vector3 at = WorldPosition - Vector3.Up * Height;
+			Vector3 d = Ahead( current, at, (Wheels > 0 ? Wheels : 100) * WorldScale.x, forward ) - at;
+			if ( !forward ) d = d * -1;
+			if ( d.x != 0 || d.y != 0 ) want = MpPrtPathTrack.AnglesOf( d );
+		}
+		else
+		{
+			Angles a = current.Facing( forward );
+			Angles b = goal != current ? goal.Facing( forward ) : a;
+			if ( NoPitch ) b.pitch = a.pitch;
+			want = Rotation.Slerp( a.ToRotation(), b.ToRotation(), Along( OrientationType == 3 ) ).Angles();
+		}
+		float pitch = NoPitch ? 0 : AngleDistance( want.pitch, now.pitch );
+		float yaw = AngleDistance( want.yaw, now.yaw );
+		float roll = 0;
+		if ( Bank != 0 )
+		{
+			float rate = yaw / Time.Delta;
+			if ( rate < -5 ) roll = Toward( -Bank, now.roll, Bank * 2 );
+			else if ( rate > 5 ) roll = Toward( Bank, now.roll, Bank * 2 );
+			else roll = Toward( 0, now.roll, Bank * 4 ) * 4;
+			roll = roll * Math.Min( Time.Delta, 0.25f );
+		}
+		if ( pitch == 0 && yaw == 0 && roll == 0 ) return;
+		WorldRotation = new Angles( now.pitch + pitch, now.yaw + yaw, now.roll + roll ).ToRotation();
+	}
+
+	/// <summary>Puts it at a corner at once, facing the way the path goes there.</summary>
+	void PlaceAt( MpPrtPathTrack node )
+	{
+		WorldPosition = node.WorldPosition + Vector3.Up * Height;
+		if ( FixedOrientation || Wheels <= 0 ) return;
+		Angles a = node.Facing( forward );
+		if ( NoPitch ) a.pitch = WorldRotation.Angles().pitch;
+		WorldRotation = a.ToRotation();
 	}
 
 	void Begin()
@@ -1747,19 +1888,20 @@ public class MpPrtTrain : MpPrtEntity
 		Vector3 target = goal.WorldPosition + Vector3.Up * Height;
 		Vector3 delta = target - WorldPosition;
 		float dist = delta.Length;
+		UpdateSpeed();
 		// a train in the 3D skybox is scaled up with it: its speed too
 		float step = speed * WorldScale.x * Time.Delta;
-		if ( dist > step && dist > 0.01f ) { WorldPosition = WorldPosition + delta * (step / dist); return; }
+		if ( dist > step && dist > 0.01f ) { WorldPosition = WorldPosition + delta * (step / dist); Turn(); return; }
 		WorldPosition = target;
 		MpPrtPathTrack at = goal;
 		current = at;
-		if ( at.Speed > 0 ) speed = at.Speed;
+		if ( NoControl && at.Speed > 0 ) speed = at.Speed;
 		at.Passed( GameObject );
 		Fire( OnNext, GameObject );
 		MpPrtPathTrack n = forward ? at.NextNode() : at.PrevNode();
 		if ( n == null || n.Disabled ) { goal = at; Halt(); return; }
 		goal = n;
-		if ( n.Teleport ) { WorldPosition = n.WorldPosition + Vector3.Up * Height; }
+		if ( n.Teleport ) PlaceAt( n ); else Turn();
 	}
 
 	static float Num( string s )
@@ -1791,7 +1933,7 @@ public class MpPrtTrain : MpPrtEntity
 		{
 			MpPrtPathTrack p = FindEntity( Scene, param.Trim() ) as MpPrtPathTrack;
 			if ( p == null ) return;
-			if ( i == "teleporttopathtrack" ) { WorldPosition = p.WorldPosition + Vector3.Up * Height; current = p; goal = forward ? p.NextNode() : p.PrevNode(); if ( goal == null ) goal = p; }
+			if ( i == "teleporttopathtrack" ) { PlaceAt( p ); current = p; goal = forward ? p.NextNode() : p.PrevNode(); if ( goal == null ) goal = p; }
 			else { goal = p; speed = MaxSpeed; Begin(); }
 		}
 	}

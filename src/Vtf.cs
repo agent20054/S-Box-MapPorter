@@ -11,7 +11,7 @@ static class Vtf
 		BGRX8888 = 16, BGR565 = 17, BGRX5551 = 18, BGRA4444 = 19, DXT1_ONEBITALPHA = 20, BGRA5551 = 21, UV88 = 22,
 		UVWQ8888 = 23, RGBA16161616F = 24, RGBA16161616 = 25, UVLX8888 = 26;
 
-	public const int FlagEnvmap = 0x4000, FlagOneBitAlpha = 0x1000, FlagEightBitAlpha = 0x2000, FlagNormal = 0x80;
+	public const int FlagEnvmap = 0x4000, FlagOneBitAlpha = 0x1000, FlagEightBitAlpha = 0x2000, FlagNormal = 0x80, FlagNoMip = 0x100;
 
 	static int BlockBytes( int format ) => format switch { DXT1 or DXT1_ONEBITALPHA => 8, DXT3 or DXT5 => 16, _ => 0 };
 
@@ -88,7 +88,45 @@ static class Vtf
 
 	public static Image Decode( byte[] d ) => Decode( d, 0 );
 
-	public static Image Decode( byte[] d, int face )
+	/// <summary>How many copies (mips) of a texture a VTF holds; 1 when the game only ever uses the full one.</summary>
+	public static (int W, int H, int Mips)? Sizes( byte[] d )
+	{
+		if ( d.Length < 64 || d[0] != 'V' || d[1] != 'T' || d[2] != 'F' ) return null;
+		var noMips = (BitConverter.ToInt32( d, 20 ) & FlagNoMip) != 0;
+		return (BitConverter.ToUInt16( d, 16 ), BitConverter.ToUInt16( d, 18 ), noMips ? 1 : Math.Max( 1, (int)d[56] ));
+	}
+
+	/// <summary>A texture as the game shows it from far away, lod steps down its mips: the last whole step's stored copy, made
+	/// as bright as the mix of that one and the next the game draws. byAlpha: only what isn't see-through counts.</summary>
+	public static Image DecodeFar( byte[] d, float lod, bool normal, bool byAlpha )
+	{
+		if ( Sizes( d ) is not { } size || size.Mips < 2 || lod <= 0 ) return Decode( d );
+		var mip = Math.Min( (int)lod, size.Mips - 1 );
+		while ( mip > 0 && Math.Min( size.W >> mip, size.H >> mip ) < 4 ) mip--;
+		var img = Decode( d, 0, mip );
+		if ( normal || mip + 1 >= size.Mips ) return img;
+		System.Numerics.Vector3 have = Mean( img ), next = Mean( Decode( d, 0, mip + 1 ) );
+		var want = System.Numerics.Vector3.Lerp( have, next, Math.Clamp( lod - mip, 0, 1 ) );
+		var rgba = (byte[])img.Rgba.Clone();
+		float[] k = [have.X > 1e-5f ? want.X / have.X : 1, have.Y > 1e-5f ? want.Y / have.Y : 1, have.Z > 1e-5f ? want.Z / have.Z : 1];
+		for ( var i = 0; i < rgba.Length; i++ )
+			if ( i % 4 != 3 ) rgba[i] = (byte)Math.Clamp( MathF.Round( rgba[i] * MathF.Pow( k[i % 4], 1 / 2.2f ) ), 0, 255 );
+		return img with { Rgba = rgba };
+
+		System.Numerics.Vector3 Mean( Image m )
+		{
+			var sum = new double[3]; double weight = 0;
+			for ( var i = 0; i < m.Rgba.Length; i += 4 )
+			{
+				var a = byAlpha && m.HasAlpha ? m.Rgba[i + 3] / 255.0 : 1;
+				for ( var c = 0; c < 3; c++ ) sum[c] += a * Math.Pow( m.Rgba[i + c] / 255.0, 2.2 );
+				weight += a;
+			}
+			return weight <= 0 ? default : new( (float)(sum[0] / weight), (float)(sum[1] / weight), (float)(sum[2] / weight) );
+		}
+	}
+
+	public static Image Decode( byte[] d, int face, int mip = 0 )
 	{
 		if ( d.Length < 64 || d[0] != 'V' || d[1] != 'T' || d[2] != 'F' ) throw new InvalidDataException( "Not a VTF" );
 		int major = BitConverter.ToInt32( d, 4 ), minor = BitConverter.ToInt32( d, 8 );
@@ -124,11 +162,13 @@ static class Vtf
 
 		// mips are stored smallest first; the largest (mip 0) comes last
 		long offset = dataStart;
-		for ( var m = mips - 1; m >= 1; m-- )
+		mip = Math.Clamp( mip, 0, Math.Max( 0, mips - 1 ) );
+		for ( var m = mips - 1; m > mip; m-- )
 		{
 			int mw = Math.Max( 1, width >> m ), mh = Math.Max( 1, height >> m ), md = Math.Max( 1, depth >> m );
 			offset += Size( format, mw, mh ) * frames * faces * md;
 		}
+		(width, height) = (Math.Max( 1, width >> mip ), Math.Max( 1, height >> mip ));
 		var size = Size( format, width, height );
 		offset += size * Math.Clamp( face, 0, faces - 1 );
 		if ( offset + size > d.Length ) throw new InvalidDataException( "VTF is truncated" );

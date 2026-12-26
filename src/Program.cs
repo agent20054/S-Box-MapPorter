@@ -127,6 +127,7 @@ if ( propFolderMode )
 }
 
 var folders = new Dictionary<string, FolderSource>( StringComparer.OrdinalIgnoreCase );
+var failed = false;
 foreach ( var b in bsps )
 {
 	// <root>/maps/x.bsp -> <root>
@@ -148,6 +149,7 @@ foreach ( var b in bsps )
 	catch ( Exception e ) when ( e is IOException or InvalidDataException or UnauthorizedAccessException )
 	{
 		W( $"{Path.GetFileName( b )}: {e.Message}" );
+		failed = true;
 	}
 	W( "" );
 	W( new string( '-', 78 ) );
@@ -159,7 +161,7 @@ if ( outFile is not null )
 	File.WriteAllLines( outFile, lines );
 	Console.WriteLine( $"Report saved to {outFile}" );
 }
-return Pause( 0 );
+return Pause( failed ? 1 : 0 );
 
 // Reads an answer in the window. Options can follow it, as on the command line: 1 --reindex --out report.txt
 string Ask( string prompt )

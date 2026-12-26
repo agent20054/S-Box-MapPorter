@@ -261,7 +261,7 @@ sealed class ModelConverter( ScanResult content, string assetsRoot, MaterialConv
 
 	/// <summary>Vertex positions, normals and UVs of LOD 0, with the .vvd fixup table applied.</summary>
 
-	static void WriteVmdl( string vmdlOut, string smdRel, List<string> materials, bool physicsHull, string surface, bool collision = true )
+	internal static void WriteVmdl( string vmdlOut, string smdRel, List<string> materials, bool physicsHull, string surface, bool collision = true )
 	{
 		var sb = new StringBuilder();
 		sb.AppendLine( "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:modeldoc29:version{3cec427c-1b0e-4d48-a90a-0436f33a6041} -->" );

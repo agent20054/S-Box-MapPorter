@@ -97,6 +97,33 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		return variants[id] = path;
 	}
 
+	// while converting a copy for something that is only ever seen from far away: how many steps down the textures' mips
+	float farLod; bool farByAlpha;
+	string FarName => farLod > 0 ? $"_far{farLod * 100:0}" : "";
+	Vtf.Image Decoded( byte[] vtf, bool normal = false, float finer = 0 ) => farLod > 0 ? Vtf.DecodeFar( vtf, farLod + finer, normal, farByAlpha ) : Vtf.Decode( vtf );
+
+	/// <summary>The texture of a material converted under its own name: its size and how many mips the game has of it.
+	/// Null for one that has none, or that isn't drawn from a plain texture.</summary>
+	public (int W, int H, int Mips)? FarSource( string vmat )
+	{
+		if ( vmat.StartsWith( "materials/tools/" ) || LoadVmt( vmat["materials/".Length..^".vmat".Length] ) is not { } m || m.Shader.StartsWith( "water" ) || m.Shader == "refract" ) return null;
+		if ( !m.Kv.TryGetValue( "$basetexture", out var src ) || content.Read( Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( src ), @"^materials/", "" ), ".vtf" ) ) is not { } data ) return null;
+		return Vtf.Sizes( data ) is { Mips: > 1 } s ? s : null;
+	}
+
+	/// <summary>A copy of a converted material as it looks in GMod from far away (see <see cref="SkyFar"/>), lod steps down its mips.</summary>
+	public string GetFar( string vmat, float lod )
+	{
+		var material = vmat["materials/".Length..^".vmat".Length];
+		var id = $"{material}|far{lod:0.##}";
+		if ( variants.TryGetValue( id, out var path ) ) return path;
+		bool On( string k ) => LoadVmt( material )!.Value.Kv.TryGetValue( k, out var v ) && v.Trim() is "1" or "true";
+		farLod = lod; farByAlpha = On( "$translucent" ) || On( "$alphatest" ); variantSuffix = FarName;
+		try { path = Convert( material ); }
+		finally { farLod = 0; farByAlpha = false; variantSuffix = ""; }
+		return variants[id] = path;
+	}
+
 	static readonly Dictionary<string, string> ToolMaterials = new()
 	{
 		["tools/toolsnodraw"] = "materials/tools/toolsnodraw.vmat",
@@ -442,12 +469,12 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	static float ToLinear( byte c ) => MathF.Pow( c / 255f, 2.2f );
 	static byte ToGamma( float v ) => (byte)Math.Clamp( MathF.Round( MathF.Pow( Math.Clamp( v, 0, 1 ), 1 / 2.2f ) * 255 ), 0, 255 );
 
-	Vtf.Image? LoadVtf( string source )
+	Vtf.Image? LoadVtf( string source, float finer = 0 )
 	{
 		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( source ), @"^materials/", "" ), ".vtf" );
 		var data = content.Read( vtf );
 		if ( data is null ) return null;
-		try { return Vtf.Decode( data ); }
+		try { return Decoded( data, false, finer ); }
 		catch ( Exception e ) when ( e is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentException ) { return null; }
 	}
 
@@ -459,13 +486,13 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		var scale = Num( "$detailscale", 4 ); var factor = Num( "$detailblendfactor", 1 );
 		if ( scale <= 0 || factor <= 0 ) return null;
 		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( kv["$detail"] ), @"^materials/", "" ), ".vtf" );
-		var outRel = string.Create( CultureInfo.InvariantCulture, $"{vtf[..^4]}_glow_{scale:0.###}_{factor:0.###}" ).Replace( '.', 'p' ) + ".tga";
+		var outRel = string.Create( CultureInfo.InvariantCulture, $"{vtf[..^4]}_glow_{scale:0.###}_{factor:0.###}" ).Replace( '.', 'p' ) + FarName + ".tga";
 		if ( over is not null ) outRel = $"{over[..^4]}_with_{Path.GetFileName( outRel )}";
 		var outPath = Path.Combine( assetsRoot, outRel );
 		if ( FromSameFile( outRel, vtf ) && File.Exists( outPath ) ) return outRel;
 		var under = over is null ? null : Vtf.ReadTga( Path.Combine( assetsRoot, over ) );
 		if ( over is not null && under is null ) return null;
-		if ( LoadVtf( kv["$detail"] ) is not { } img ) { Problems.Add( $"texture not found: {vtf}" ); return null; }
+		if ( LoadVtf( kv["$detail"], MathF.Log2( scale ) ) is not { } img ) { Problems.Add( $"texture not found: {vtf}" ); return null; }
 		int w = Math.Clamp( (int)(img.Width * MathF.Max( 1, scale )), 4, 2048 ), h = Math.Clamp( (int)(img.Height * MathF.Max( 1, scale )), 4, 2048 );
 		if ( under is not null ) { w = Math.Max( w, under.Width ); h = Math.Max( h, under.Height ); }
 		var rgba = new byte[w * h * 4];
@@ -531,7 +558,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		// in steps of 0.05: nearby cubemaps of a room share one texture
 		env = QuantizeEnv( env );
 		var envKey = EnvKey( env );
-		var outRel = $"{stem}_{(reflectionOnly ? "refl" : "env")}{maskMode}_l{key}_e{envKey}.tga";
+		var outRel = $"{stem}_{(reflectionOnly ? "refl" : "env")}{maskMode}_l{key}_e{envKey}{FarName}.tga";
 		var outPath = Path.Combine( assetsRoot, outRel );
 		if ( FromSameFile( outRel, stem + ".vtf" ) && File.Exists( outPath ) ) return outRel;
 		var img = LoadVtf( bsrc );
@@ -655,14 +682,14 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	{
 		var vtf = Paths.WithExt( "materials/" + Regex.Replace( Paths.Norm( source ), @"^materials/", "" ), ".vtf" );
 		var stem = vtf[..^4];
-		var outRel = $"{stem}{suffix}.tga";
+		var outRel = $"{stem}{suffix}{FarName}.tga";
 		var outPath = Path.Combine( assetsRoot, outRel );
 		if ( FromSameFile( outRel, vtf ) && File.Exists( outPath ) ) return outRel;
 		var data = content.Read( vtf );
 		if ( data is null ) { Problems.Add( $"texture not found: {vtf}" ); return null; }
 		try
 		{
-			var img = Vtf.Decode( data );
+			var img = Decoded( data, normal );
 			var rgba = img.Rgba;
 			if ( alphaAsMask )
 			{

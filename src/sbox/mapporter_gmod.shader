@@ -21,6 +21,11 @@ public struct MapPorterGmod : ISurface
 {
 	typealias Varyings = GmodVaryings;
 
+	[Feature, AlphaTest] bool AlphaTest;
+	[Feature, Blend( BlendMode.Alpha )] bool Translucent;
+	[Feature, Blend( BlendMode.Additive )] bool AdditiveBlend;
+	[Feature, TwoSided] bool RenderBackfaces;
+
 	[Srgb, Opacity] Texture2D Base;
 	[Srgb] Texture2D Base2;
 	[Srgb] Texture2D Lightmap;

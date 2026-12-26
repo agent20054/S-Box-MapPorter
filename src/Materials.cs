@@ -15,6 +15,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	public readonly List<string> Problems = [];
 	public int TexturesWritten, MaterialsWritten;
 	/// <summary>The map's average env_cubemap colour (linear): what a shiny Source surface reflects on average.</summary>
+	/// <summary>The world is drawn with GMod's own light and cubemaps (GmodDraw): the copies of its materials that vbsp made for
+	/// each cubemap (maps/...) are only what a bullet or a footstep finds here, and need no reflections of their own.</summary>
+	public bool WorldInGmodLight { get; set; }
 	public System.Numerics.Vector3 EnvAverage { get; set; } = new( 0.25f );
 	// while converting a variant for one spot of the map: the env_cubemap there, and the suffix of the variant's name
 	System.Numerics.Vector3? envHere;
@@ -185,6 +188,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		if ( !File.Exists( path ) || File.ReadAllText( path ) != text ) { File.WriteAllText( path, text ); MaterialsWritten++; }
 		return target;
 	}
+
+	/// <summary>A GMod material as its .vmt has it: its shader and its settings.</summary>
+	public (string Shader, Dictionary<string, string> Kv)? Source( string material ) => LoadVmt( Paths.Norm( material ) );
 
 	(string Shader, Dictionary<string, string> Kv)? LoadVmt( string material, int depth = 0 )
 	{
@@ -404,7 +410,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			// Source adds the env_cubemap reflection on top of the lit surface, unlit: base x lightmap + cubemap x $envmaptint
 			// x mask. That is s&box's self-illumination with no albedo factor: the reflection (at the nearest cubemap's average
 			// colour) becomes the self-illum texture. A material that already self-illuminates gets it folded into its colour.
-			var envRefl = !alphaTest && !translucent && kv.ContainsKey( "$envmap" ) ? EnvTexture( shader, kv, !selfIllum ) : null;
+			var envRefl = !alphaTest && !translucent && !(WorldInGmodLight && material.StartsWith( "maps/" )) && kv.ContainsKey( "$envmap" ) ? EnvTexture( shader, kv, !selfIllum ) : null;
 			Line( sb, "TextureColor", (selfIllum ? envRefl : null) ?? Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
 			// $detailblendmode 5 adds the detail texture on top of the lit surface, unlit (TextureCombinePostLighting)
 			if ( glowDetail && !selfIllum && GlowDetail( kv, envRefl ) is { } glow )

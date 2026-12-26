@@ -334,7 +334,25 @@ sealed class ModelConverter( ScanResult content, string assetsRoot, MaterialConv
 		File.WriteAllText( vmdlOut, sb.ToString() );
 	}
 
-	static (Vector3 P, Vector3 N, Vector2 Uv, int Bone)[] ReadVvd( byte[] vvd )
+	/// <summary>The tangents of the vertices <see cref="ReadVvd"/> gives, in the same order.</summary>
+	public static Vector4[] ReadTangents( byte[] vvd )
+	{
+		int numLod0 = BitConverter.ToInt32( vvd, 16 ), numFixups = BitConverter.ToInt32( vvd, 48 ), fixupStart = BitConverter.ToInt32( vvd, 52 ), start = BitConverter.ToInt32( vvd, 60 );
+		float F( int at ) => at + 4 <= vvd.Length ? BitConverter.ToSingle( vvd, at ) : 0;
+		Vector4 One( int i ) => new( F( start + i * 16 ), F( start + i * 16 + 4 ), F( start + i * 16 + 8 ), F( start + i * 16 + 12 ) );
+		if ( numFixups == 0 ) return Enumerable.Range( 0, numLod0 ).Select( One ).ToArray();
+		var list = new List<Vector4>( numLod0 );
+		for ( var f = 0; f < numFixups; f++ )
+		{
+			var o = fixupStart + f * 12;
+			if ( BitConverter.ToInt32( vvd, o ) < 0 ) continue;
+			var src = BitConverter.ToInt32( vvd, o + 4 );
+			for ( var i = 0; i < BitConverter.ToInt32( vvd, o + 8 ); i++ ) list.Add( One( src + i ) );
+		}
+		return list.ToArray();
+	}
+
+	public static (Vector3 P, Vector3 N, Vector2 Uv, int Bone)[] ReadVvd( byte[] vvd )
 	{
 		var numLod0 = BitConverter.ToInt32( vvd, 16 );
 		var numFixups = BitConverter.ToInt32( vvd, 48 );
@@ -843,7 +861,7 @@ sealed class ModelConverter( ScanResult content, string assetsRoot, MaterialConv
 	}
 
 	/// <summary>Strip group headers are 25 bytes, or 33 in some newer builds; pick the one whose offsets make sense.</summary>
-	static int StripGroupSize( byte[] vtx, int sgOff, int numSG, int mdlVersion )
+	public static int StripGroupSize( byte[] vtx, int sgOff, int numSG, int mdlVersion )
 	{
 		if ( numSG <= 1 ) return 25;
 		bool Ok( int size )

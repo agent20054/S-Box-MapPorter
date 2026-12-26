@@ -1518,7 +1518,9 @@ public class MpPrtFadeBrush : Component
 	/// <summary>Whether it is part see-through right now.</summary>
 	public bool Fading;
 	float alpha = -1;
+	// its pieces, each a mesh or (drawn with GMod's own light) a model
 	List<MeshComponent> drawn;
+	List<ModelRenderer> models;
 	List<Color> tints;
 	bool hasBlend;
 	// its box, from where it stands
@@ -1533,8 +1535,8 @@ public class MpPrtFadeBrush : Component
 		Vector3 at = GameObject.WorldPosition;
 		for ( int i = 0; i < drawn.Count; i++ )
 		{
-			GameObject go = drawn[i].GameObject;
-			if ( go == GameObject || drawn[i].Collision != MeshComponent.CollisionType.None ) continue;
+			GameObject go = drawn[i] != null ? drawn[i].GameObject : models[i].GameObject;
+			if ( go == GameObject || (drawn[i] != null && drawn[i].Collision != MeshComponent.CollisionType.None) ) continue;
 			go.WorldPosition = shown ? at + (eye - at) * 0.001f : at;
 			go.LocalScale = shown ? new Vector3( 0.999f, 0.999f, 0.999f ) : Vector3.One;
 		}
@@ -1556,11 +1558,20 @@ public class MpPrtFadeBrush : Component
 		{
 			box = new BBox( BoxMins, BoxMaxs );
 			drawn = new List<MeshComponent>();
+			models = new List<ModelRenderer>();
 			tints = new List<Color>();
+			foreach ( ModelRenderer r in GameObject.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) )
+			{
+				drawn.Add( null );
+				models.Add( r );
+				tints.Add( r.Tint );
+				if ( r.GameObject.Name == "fade_blend" ) hasBlend = true;
+			}
 			foreach ( MeshComponent m in GameObject.Components.GetAll<MeshComponent>( FindMode.EverythingInSelfAndDescendants ) )
 				if ( m.RenderType != ModelRenderer.ShadowRenderType.Off && !m.HideInGame )
 				{
 					drawn.Add( m );
+					models.Add( null );
 					tints.Add( m.Color );
 					if ( m.GameObject.Name == "fade_blend" ) hasBlend = true;
 				}
@@ -1583,10 +1594,13 @@ public class MpPrtFadeBrush : Component
 		{
 			// ShadowsOnly keeps it out of the game view (Off only stops its shadows); the tint's alpha fades the rest
 			// while it fades, only its see-through copy is drawn: s&box fades a solid material by leaving out pixels
-			bool shown = a > 0.002f && (!hasBlend || (drawn[i].GameObject.Name == "fade_blend") == (a < 1));
-			drawn[i].RenderType = shown ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
+			string piece = drawn[i] != null ? drawn[i].GameObject.Name : models[i].GameObject.Name;
+			bool shown = a > 0.002f && (!hasBlend || (piece == "fade_blend") == (a < 1));
+			ModelRenderer.ShadowRenderType type = shown ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
 			Color t = tints[i];
-			drawn[i].Color = new Color( t.r, t.g, t.b, t.a * a );
+			Color c2 = new Color( t.r, t.g, t.b, t.a * a );
+			if ( drawn[i] != null ) { drawn[i].RenderType = type; drawn[i].Color = c2; }
+			else { models[i].RenderType = type; models[i].Tint = c2; }
 		}
 	}
 }
@@ -1616,6 +1630,11 @@ public class MpPrtInFront : Component
 		{
 			if ( m.GameObject.Name == "faces" ) m.RenderType = fading ? ModelRenderer.ShadowRenderType.ShadowsOnly : ModelRenderer.ShadowRenderType.On;
 			else if ( m.GameObject.Name == "in_front" ) m.RenderType = fading ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
+		}
+		foreach ( ModelRenderer r in GameObject.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) )
+		{
+			if ( r.GameObject.Name == "faces" ) r.RenderType = fading ? ModelRenderer.ShadowRenderType.ShadowsOnly : ModelRenderer.ShadowRenderType.On;
+			else if ( r.GameObject.Name == "in_front" ) r.RenderType = fading ? ModelRenderer.ShadowRenderType.On : ModelRenderer.ShadowRenderType.ShadowsOnly;
 		}
 	}
 }

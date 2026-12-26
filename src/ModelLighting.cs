@@ -165,7 +165,7 @@ sealed class ModelLighting
 	}
 
 	/// <summary>How much of a light reaches a point by distance and cone, and the direction to it.</summary>
-	static (float Ratio, Vector3 Dir) Falloff( BspWorld.WorldLight l, Vector3 p )
+	public static (float Ratio, Vector3 Dir) Falloff( BspWorld.WorldLight l, Vector3 p )
 	{
 		var delta = l.Origin - p;
 		var d2 = delta.LengthSquared();
@@ -188,7 +188,7 @@ sealed class ModelLighting
 	}
 
 	/// <summary>The lights that reach p, with their direction and what arrives there.</summary>
-	List<(BspWorld.WorldLight L, Vector3 Dir, Vector3 Color)> LightsAt( Vector3 p )
+	public List<(BspWorld.WorldLight L, Vector3 Dir, Vector3 Color)> LightsAt( Vector3 p )
 	{
 		var found = new List<(BspWorld.WorldLight, Vector3, Vector3)>();
 		p = world.OpenNear( p );
@@ -215,7 +215,7 @@ sealed class ModelLighting
 		}
 	}
 
-	static void Add( Vector3[] cube, int at, Vector3 dir, Vector3 color )
+	public static void Add( Vector3[] cube, int at, Vector3 dir, Vector3 color )
 	{
 		for ( var f = 0; f < 6; f++ )
 		{

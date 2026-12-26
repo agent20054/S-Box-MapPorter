@@ -58,7 +58,7 @@ static class Baker
 
 	static readonly float SkyNearSolid = float.TryParse( Environment.GetEnvironmentVariable( "MP_SKY_NEAR" ), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var nsv ) ? nsv : 32;
 
-	static JsonObject Component( string type, params (string Key, JsonNode? Value)[] props )
+	internal static JsonObject Component( string type, params (string Key, JsonNode? Value)[] props )
 	{
 		var c = new JsonObject { ["__type"] = type, ["__guid"] = Guid.NewGuid().ToString(), ["__enabled"] = true };
 		foreach ( var (k, v) in props ) if ( v is not null ) c[k] = v;
@@ -106,6 +106,21 @@ static class Baker
 
 	// meshes that get GMod's baked lighting, collected while the world is built
 	static List<LightmapMesh>? lightmapMeshes;
+
+	/// <summary>Draws the map with GMod's own light, when it has any.</summary>
+	static GmodDraw? gmod;
+
+	static void AddComponents( JsonObject go, IEnumerable<JsonObject> comps ) { foreach ( var c in comps ) AddComponent( go, c ); }
+
+	/// <summary>An object at `at` that draws faces of the map in GMod's light, or null when none of them is drawn.</summary>
+	static JsonObject? GmodFaces( string name, IEnumerable<Poly> polys, Vector3 at, string renderType = "On" )
+	{
+		var mesh = gmod!.Faces( polys, at );
+		if ( mesh < 0 ) return null;
+		var go = GameObject( name, at, Quaternion.Identity );
+		AddComponents( go, gmod.World( mesh, at, renderType ) );
+		return go;
+	}
 	static string assetsDir = "";
 
 	public static void Bake( ScanResult scan, string projectRoot, Action<string> w, Options opt )
@@ -202,6 +217,8 @@ static class Baker
 		// room thresholds: doors, lifts and areaportals, where a fine probe volume goes
 		var thresholdBoxes = new List<(Vector3 Mins, Vector3 Maxs, string Class)>();
 		lightmapMeshes = gmLight is { HasData: true } ? [] : null;
+		gmod = gmLight is { HasData: true } ? new GmodDraw( bsp, world, gmLight, mats, scan.Read, assets ) : null;
+		mats.WorldInGmodLight = gmod is not null;
 
 		// ---- 3D skybox: everything in the sky_camera's area is drawn scaled up around the map
 		var skyCam = ents.FirstOrDefault( e => e.TryGetValue( "classname", out var c ) && c.Count > 0 && c[0] == "sky_camera" );
@@ -395,6 +412,11 @@ static class Baker
 			if ( mb.IsEmpty ) continue;
 			var center = mb.Center();
 			center = new Vector3( MathF.Round( center.X ), MathF.Round( center.Y ), MathF.Round( center.Z ) );
+			if ( gmod is not null )
+			{
+				if ( GmodFaces( $"faces_{key.X}_{key.Y}_{key.Z}", list, center ) is { } drawn ) AddChild( key.Sky ? sky3d : drawGo, drawn );
+				continue;
+			}
 			var go = GameObject( $"faces_{key.X}_{key.Y}_{key.Z}", center, Quaternion.Identity );
 			var faceComp = MeshComp( mb.ToJson( center, mats.Get ), "None", "On", true );
 			AddComponent( go, faceComp );
@@ -414,8 +436,11 @@ static class Baker
 			var inSky = InSky( dc + world.Planes[world.Faces[world.DispInfos[di].MapFace].Plane].Normal * 4 );
 			if ( inSky && SkyHidden( dc, world.Planes[world.Faces[world.DispInfos[di].MapFace].Plane].Normal ) ) continue;
 			if ( !inSky ) foreach ( var dp in polys ) Grow( dp.Points );
-			var go = BrushObject( $"displacement_{di}", polys, mats, inSky, lightmapScale: 1 );
-			if ( go is not null ) AddChild( inSky ? sky3d : dispGo, go );
+			var go = BrushObject( $"displacement_{di}", polys, mats, inSky, lightmapScale: 1, collisionOnly: gmod is not null );
+			if ( go is null ) continue;
+			var at = ParseVec( go["Position"]!.GetValue<string>().Replace( ',', ' ' ) );
+			if ( gmod?.Displacement( di, at ) is >= 0 and var mesh ) AddComponents( go, gmod.World( mesh, at ) );
+			AddChild( inSky ? sky3d : dispGo, go );
 		}
 		roots.Add( (JsonNode)dispGo );
 
@@ -1041,14 +1066,14 @@ static class Baker
 					// s&box draws a lightmapped mesh as static (MeshComponent: IsStatic when it has lightmap textures), so it
 					// wouldn't follow a moving door: what moves is lit by GMod's ambient probes instead
 					var moves = rides || behaviour?["__type"]?.GetValue<string>() is "MpPrtMover" or "MpPrtDoorRotating" or "MpPrtButton" or "MpPrtAnimProp" or "MpPrtTrain";
-					var vis = BrushObject( "faces", fpolys, mats, false, relativeTo: Vector3.Zero, isStatic: behaviour is null && !rides, lightmapScale: moves ? 0 : 1, separate: true, noCollision: true );
+					var vis = gmod is not null ? GmodFaces( "faces", fpolys, Vector3.Zero ) : BrushObject( "faces", fpolys, mats, false, relativeTo: Vector3.Zero, isStatic: behaviour is null && !rides, lightmapScale: moves ? 0 : 1, separate: true, noCollision: true );
 					if ( moves && fpolys.Count > 0 )
 					{
 						var fp = fpolys.SelectMany( q => q.Points ).ToList();
 						moverCentres.Add( origin + (fp.Aggregate( Vector3.Min ) + fp.Aggregate( Vector3.Max )) / 2 );
 						// a sliding door or a button keeps the lightmap it has in GMod
 						var type = behaviour?["__type"]?.GetValue<string>();
-						if ( type is "MpPrtMover" or "MpPrtButton" && !rides )
+						if ( gmod is null && type is ("MpPrtMover" or "MpPrtButton") && !rides )
 						{
 							Vector3 from = Vector3.Zero, to = Vector3.Zero;
 							if ( type == "MpPrtMover" )
@@ -1115,7 +1140,10 @@ static class Baker
 					{
 						dynProps[^1] = dynProps[^1] with { Moves = true };
 						var ago = AnimatedProp( name, origin, FromAngles( ang.X, ang.Y, ang.Z ), am, K( "DefaultAnim" ) ?? "", K( "solid" ) != "0", K( "targetname" ) ?? "", Outputs( e, "OnAnimationDone" ),
-							( part, facing ) => EnvGroup( part, IllumAt( mdlName, origin, FromAngles( ang.X, ang.Y, ang.Z ), float.TryParse( K( "modelscale" ), Inv, out var igs ) && igs > 0.01f ? igs : 1 ), facing ) );
+							( part, facing ) => EnvGroup( part, IllumAt( mdlName, origin, FromAngles( ang.X, ang.Y, ang.Z ), float.TryParse( K( "modelscale" ), Inv, out var igs ) && igs > 0.01f ? igs : 1 ), facing ),
+							( bone, at, turned, sc ) => gmod?.Model( mdlName, skinNo, origin + Vector3.Transform( at * sc, FromAngles( ang.X, ang.Y, ang.Z ) ), Quaternion.Normalize( FromAngles( ang.X, ang.Y, ang.Z ) * turned ), sc, dynProps[^1].LightAt,
+								tint: RenderColor( K ) ?? "1,1,1,1", bone: bone, whole: (origin, FromAngles( ang.X, ang.Y, ang.Z )) ),
+							float.TryParse( K( "modelscale" ), Inv, out var asc ) && asc > 0.01f ? asc : 1 );
 						var ascale = float.TryParse( K( "modelscale" ), Inv, out var ams ) && ams > 0.01f ? ams : 1;
 						if ( ascale != 1 ) ago["Scale"] = $"{F( ascale )},{F( ascale )},{F( ascale )}";
 						if ( K( "parentname" ) is { Length: > 0 } app ) parented.Add( (ago, app, origin) );
@@ -1134,7 +1162,9 @@ static class Baker
 					? PvsModel( vmdl, origin, FromAngles( ang.X, ang.Y, ang.Z ), scale, mdlName, skinNo ) : vmdl;
 				if ( scale != 1 ) go["Scale"] = $"{F( scale )},{F( scale )},{F( scale )}";
 				var solid = K( "solid" ) != "0";
-				AddComponent( go, Component( "Sandbox.ModelRenderer", ("Model", drawVmdl), ("RenderType", "On"), ("Tint", RenderColor( K ) ?? "1,1,1,1"), ("MaterialGroup", EnvGroup( drawVmdl, IllumAt( mdlName, origin, FromAngles( ang.X, ang.Y, ang.Z ), scale ) )) ) );
+				// what gets carried about is lit by the room it is in, like the players
+				if ( !physics && gmod?.Model( mdlName, skinNo, origin, FromAngles( ang.X, ang.Y, ang.Z ), scale, dynProps[^1].LightAt, tint: RenderColor( K ) ?? "1,1,1,1" ) is { } inGmod ) AddComponents( go, inGmod );
+				else AddComponent( go, Component( "Sandbox.ModelRenderer", ("Model", drawVmdl), ("RenderType", "On"), ("Tint", RenderColor( K ) ?? "1,1,1,1"), ("MaterialGroup", EnvGroup( drawVmdl, IllumAt( mdlName, origin, FromAngles( ang.X, ang.Y, ang.Z ), scale ) )) ) );
 				if ( solid ) AddComponent( go, Component( "Sandbox.ModelCollider", ("Model", vmdl), ("Static", !physics && cls != "prop_door_rotating" && !Rides( K( "parentname" ) )), ("IsTrigger", false) ) );
 				if ( physics ) AddComponent( go, Component( "Sandbox.Rigidbody", ("Gravity", true), ("MotionEnabled", true), ("StartAsleep", true) ) );
 				if ( cls != "prop_door_rotating" && K( "targetname" ) is { Length: > 0 } propTn )
@@ -1215,6 +1245,9 @@ static class Baker
 		{
 			var go = WorldLightObject( l, ambient );
 			if ( go is null ) continue;
+			// the light of the map's compiled lights is in what the compiler stored for every surface and prop, and in the ambient
+			// probes for players: only lights that get switched on later are lights of s&box's
+			if ( gmod is not null && l.Style == 0 ) { lightCount++; continue; }
 			if ( l.Style != 0 )
 			{
 				var src = namedLights.FirstOrDefault( e => Vector3.Distance( ParseVec( e["origin"][0] ), l.Origin ) < 2 );
@@ -1231,7 +1264,12 @@ static class Baker
 						// GMod draws the light's own lightmap style (with its bounced light) while it's on: that goes into the
 						// baked lightmap, and the realtime light only lights props and players, as the baked lights do
 						gmLight.OnStyles.Add( l.Style );
-						foreach ( var comp in (JsonArray)go["Components"]! ) comp!["BakeLightIndex"] = lightCount % 255;
+						if ( gmod is not null )
+						{
+							var lamps = (JsonArray)go["Components"]!;
+							foreach ( var lamp in lamps.OfType<JsonObject>().Where( c => c["__type"]!.GetValue<string>().StartsWith( "Sandbox." ) ).ToList() ) lamps.Remove( lamp );
+						}
+						else foreach ( var comp in (JsonArray)go["Components"]! ) comp!["BakeLightIndex"] = lightCount % 255;
 						lightCount++;
 						bakedSwitchable++;
 					}
@@ -1315,7 +1353,15 @@ static class Baker
 			// GMod lights static props with vrad's per-vertex colours (sp_N.vhv in the map), not the world's lightmaps. The
 			// engine can't use them with a normal map: it lights those props like any other model
 			var bumped = leafAmb is not null && models.UsesNormalMap( sp.Model );
-			var vhv = gmLight is { HasData: true } && !propInSky ? (gmLight.Hdr ? scan.Read( $"sp_hdr_{sp.Index}.vhv" ) : null) ?? scan.Read( $"sp_{sp.Index}.vhv" ) : null;
+			var vhv = gmLight is { HasData: true } && (!propInSky || gmod is not null) ? (gmLight.Hdr ? scan.Read( $"sp_hdr_{sp.Index}.vhv" ) : null) ?? scan.Read( $"sp_{sp.Index}.vhv" ) : null;
+			if ( gmod?.Model( sp.Model, sp.Skin, sp.Origin, spRot, sp.Scale, sp.LightAt, vhv ) is { } inGmod )
+			{
+				AddComponents( go, inGmod );
+				if ( sp.Solid != 0 && !propInSky ) AddComponent( go, Component( "Sandbox.ModelCollider", ("Model", vmdl), ("Static", true), ("IsTrigger", false) ) );
+				AddChild( propInSky ? sky3d : propsGo, go );
+				staticProps++;
+				continue;
+			}
 			var vertexLight = vhv is not null && !bumped ? models.StaticLighting( sp.Model, vhv ) : null;
 			var parts = vertexLight is not null ? models.Pieces( vmdl, sp.Scale ) : [];
 			if ( parts.Count == 0 ) AddComponent( go, Component( "Sandbox.ModelRenderer", ("Model", vmdl), ("RenderType", "On"), ("Tint", "1,1,1,1"), ("MaterialGroup", EnvGroup( vmdl, IllumAt( sp.Model, sp.Origin, spRot, sp.Scale ) )) ) );
@@ -1434,7 +1480,7 @@ static class Baker
 			skyRoots = new JsonArray();
 			foreach ( var ch in ((JsonArray)sky3d["Children"]!).ToList() ) { ((JsonArray)sky3d["Children"]!).Remove( ch ); skyRoots.Add( ch ); }
 			// the skybox scene has no lights of its own but what stands in its room: it sees the map's sun too
-			foreach ( var lc in ((JsonArray)lightsGo["Children"]!).OfType<JsonObject>().Where( o => o["Name"]?.GetValue<string>() == "Sun" ).ToList() )
+			if ( gmod is null ) foreach ( var lc in ((JsonArray)lightsGo["Children"]!).OfType<JsonObject>().Where( o => o["Name"]?.GetValue<string>() == "Sun" ).ToList() )
 				skyRoots.Add( NewGuids( lc.DeepClone() ) );
 			AddComponent( sky3d, Component( "Sandbox.Skybox3D", ("SkyboxScene", $"maps/{bsp.Name}/{bsp.Name}_skybox.scene") ) );
 			roots.Add( (JsonNode)sky3d );
@@ -1536,6 +1582,8 @@ static class Baker
 				var bigProps = new List<BigProp>();
 				foreach ( var (o, r, m, sc, lightAt, vmdl, movesAbout) in dynProps )
 				{
+					// drawn with its own light already
+					if ( gmod is not null && !movesAbout ) continue;
 					if ( models.Bounds( m ) is not { } b ) continue;
 					var shape = vmdl is null ? null : models.Shape( vmdl );
 					if ( movesAbout && leafAmb is not null )
@@ -1786,15 +1834,17 @@ static class Baker
 		}
 		// after the lightmaps: the copies share their meshes' place in it
 		foreach ( var f in fading ) AddBlendCopies( f.Go, mats );
+		gmod?.Finish( leafAmb, direct, w );
 		if ( skyScene is not null )
 		{
 			// the spots of the skybox a player's view goes through: the playable map, scaled down
-			if ( playMin.X <= playMax.X ) SkyFar.Apply( (JsonArray)skyScene["GameObjects"]!, assets, mats, models, (camOrigin + playMin / skyScale, camOrigin + playMax / skyScale), w );
+			if ( gmod is null && playMin.X <= playMax.X ) SkyFar.Apply( (JsonArray)skyScene["GameObjects"]!, assets, mats, models, (camOrigin + playMin / skyScale, camOrigin + playMax / skyScale), w );
 			var skyScenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + "_skybox.scene" );
 			Directory.CreateDirectory( Path.GetDirectoryName( skyScenePath )! );
 			File.WriteAllText( skyScenePath, skyScene.ToJsonString( new JsonSerializerOptions { WriteIndented = false, TypeInfoResolver = CacheJson.Default } ) );
 		}
 		lightmapMeshes = null;
+		gmod = null;
 		var scenePath = Path.Combine( assets, "maps", bsp.Name, bsp.Name + ".scene" );
 		Directory.CreateDirectory( Path.GetDirectoryName( scenePath )! );
 		File.WriteAllText( scenePath, scene.ToJsonString( new JsonSerializerOptions { WriteIndented = false, TypeInfoResolver = CacheJson.Default } ) );
@@ -1903,14 +1953,15 @@ static class Baker
 					Points = [corner, corner + new Vector3( Speck * way, 0, 0 ), corner + new Vector3( 0, Speck * way, 0 )], Material = faces[0].Material,
 					UAxis = faces[0].UAxis, VAxis = faces[0].VAxis, Scale = faces[0].Scale, Offset = faces[0].Offset, TexWidth = faces[0].TexWidth, TexHeight = faces[0].TexHeight,
 				} );
-			if ( BrushObject( "in_front", around, mats, false, relativeTo: Vector3.Zero, isStatic: false, separate: true, noCollision: true ) is not { } copy ) continue;
+			if ( (gmod is not null ? GmodFaces( "in_front", around, Vector3.Zero ) : BrushObject( "in_front", around, mats, false, relativeTo: Vector3.Zero, isStatic: false, separate: true, noCollision: true )) is not { } copy ) continue;
 			var original = ((JsonArray)go["Children"]!).OfType<JsonObject>().First( k => (string?)k["Name"] == "faces" );
-			var part = ((JsonArray)copy["Components"]!).OfType<JsonObject>().First( c => (string?)c["__type"] == "Sandbox.MeshComponent" );
+			var (kind, colour) = gmod is not null ? ("Sandbox.ModelRenderer", "Tint") : ("Sandbox.MeshComponent", "Color");
+			var part = ((JsonArray)copy["Components"]!).OfType<JsonObject>().First( c => (string?)c["__type"] == kind );
 			part["RenderType"] = "ShadowsOnly";
-			part["Color"] = ((JsonArray)original["Components"]!).OfType<JsonObject>().First( c => (string?)c["__type"] == "Sandbox.MeshComponent" )["Color"]!.DeepClone();
+			part[colour] = ((JsonArray)original["Components"]!).OfType<JsonObject>().First( c => (string?)c["__type"] == kind )[colour]!.DeepClone();
 			AddChild( go, copy );
 			AddComponent( go, Component( "MpPrtInFront", ("StandIns", string.Join( ";", behind.Select( f => f.Name ) )) ) );
-			if ( !volumes.Any( v => v.Centre == (from + to) / 2 ) ) volumes.Add( ("unlit", (from + to) / 2, new Vector3[6]) );
+			if ( gmod is null && !volumes.Any( v => v.Centre == (from + to) / 2 ) ) volumes.Add( ("unlit", (from + to) / 2, new Vector3[6]) );
 		}
 	}
 
@@ -1921,6 +1972,16 @@ static class Baker
 		foreach ( var k in ((JsonArray)go["Children"]!).OfType<JsonObject>().ToList() )
 			foreach ( var c in ((JsonArray)k["Components"]!).OfType<JsonObject>().ToList() )
 			{
+				if ( gmod is not null && c["__type"]?.GetValue<string>() == "MpPrtGmod" )
+				{
+					var twin = NewGuids( k.DeepClone() );
+					twin["Name"] = "fade_blend";
+					foreach ( var tc in ((JsonArray)twin["Components"]!).OfType<JsonObject>() )
+						if ( tc["__type"]!.GetValue<string>() == "MpPrtGmod" ) gmod.Copied( tc, gmod.BlendedCopy( c["Mesh"]!.GetValue<int>() ) );
+						else tc["RenderType"] = "ShadowsOnly";
+					AddChild( go, (JsonObject)twin );
+					continue;
+				}
 				if ( c["__type"]?.GetValue<string>() != "Sandbox.MeshComponent" || c["RenderType"]?.GetValue<string>() == "Off" || c["HideInGame"]?.GetValue<bool>() == true ) continue;
 				var copy = (JsonObject)c.DeepClone();
 				copy["__guid"] = Guid.NewGuid().ToString();
@@ -2104,6 +2165,7 @@ static class Baker
 		if ( go["Components"] is JsonArray cs )
 			foreach ( var c in cs.OfType<JsonObject>() )
 				if ( c["__type"]?.GetValue<string>() == "Sandbox.MeshComponent" && c["RenderType"]?.GetValue<string>() != "Off" ) c["Color"] = color;
+				else if ( c["__type"]?.GetValue<string>() == "Sandbox.ModelRenderer" ) c["Tint"] = color;
 		if ( go["Children"] is JsonArray ks ) foreach ( var k in ks.OfType<JsonObject>() ) TintMeshes( k, color );
 	}
 
@@ -2247,7 +2309,7 @@ static class Baker
 
 	static void WriteRuntimeCode( string projectRoot, Action<string> w )
 	{
-		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader" } )
+		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtGmod.csx", "mapporter_gmod.shader", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader" } )
 		{
 			using var res = typeof( Baker ).Assembly.GetManifestResourceStream( name );
 			if ( res is null ) continue;
@@ -2462,6 +2524,7 @@ static class Baker
 		if ( mb.IsEmpty ) return null;
 		var c = mb.Center();
 		var center = new Vector3( MathF.Round( c.X ), MathF.Round( c.Y ), MathF.Round( c.Z ) );
+		if ( gmod is not null ) return GmodFaces( name, [poly], center, "Off" );
 		var go = GameObject( name, center, Quaternion.Identity );
 		var comp = MeshComp( mb.ToJson( center, mats.Get ), "None", "Off", true );
 		comp["HideInGame"] = false;
@@ -2472,7 +2535,8 @@ static class Baker
 	}
 
 	/// <summary>A prop_dynamic that plays its model's animations: one child per moving part, posed by MpPrtAnimProp.</summary>
-	static JsonObject AnimatedProp( string name, Vector3 origin, Quaternion rot, AnimatedModel am, string defaultAnim, bool solid, string targetName, string onDone, Func<string, Vector3?, string?> envGroup )
+	static JsonObject AnimatedProp( string name, Vector3 origin, Quaternion rot, AnimatedModel am, string defaultAnim, bool solid, string targetName, string onDone, Func<string, Vector3?, string?> envGroup,
+		Func<int, Vector3, Quaternion, float, JsonObject[]?> gmodPart, float scale )
 	{
 		var go = GameObject( name, origin, rot );
 		var start = am.Seqs.FirstOrDefault( q => q.Name.Equals( defaultAnim, StringComparison.OrdinalIgnoreCase ) )
@@ -2491,7 +2555,8 @@ static class Baker
 			var part = GameObject( $"bone_{bone}", wp[bone], wr[bone] );
 			// the whole model reflects one env_cubemap, the one by its lighting origin, but each side only what's in front of it:
 			// a door between a lit room and the dark outside doesn't show the room's light outside
-			if ( am.Sides.TryGetValue( bone, out var sides ) && sides.Count > 0 )
+			if ( gmodPart( bone, wp[bone], wr[bone], scale ) is { } drawn ) AddComponents( part, drawn );
+			else if ( am.Sides.TryGetValue( bone, out var sides ) && sides.Count > 0 )
 				foreach ( var (facing, sideVmdl) in sides )
 				{
 					var side = GameObject( Path.GetFileNameWithoutExtension( sideVmdl ), Vector3.Zero, Quaternion.Identity );

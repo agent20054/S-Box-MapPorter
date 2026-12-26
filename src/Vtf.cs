@@ -128,6 +128,17 @@ static class Vtf
 
 	public static Image Decode( byte[] d, int face, int mip = 0 )
 	{
+		var (offset, size, width, height, format, flags, envmap) = Locate( d, face, mip );
+		var rgba = ToRgba( d.AsSpan( (int)offset, (int)size ), format, width, height );
+		return new Image( width, height, rgba, HasAlpha( format, flags ), envmap, flags );
+	}
+
+	static bool HasAlpha( int format, int flags ) => (flags & (FlagOneBitAlpha | FlagEightBitAlpha)) != 0
+		|| format is DXT3 or DXT5 or BGRA8888 or RGBA8888 or ABGR8888 or ARGB8888 or BGRA4444 or BGRA5551 or IA88 or A8 or DXT1_ONEBITALPHA;
+
+	/// <summary>Where one mip of one face (of the first frame) is in the file, its size there and in pixels.</summary>
+	static (long Offset, long Size, int Width, int Height, int Format, int Flags, bool Envmap) Locate( byte[] d, int face, int mip )
+	{
 		if ( d.Length < 64 || d[0] != 'V' || d[1] != 'T' || d[2] != 'F' ) throw new InvalidDataException( "Not a VTF" );
 		int major = BitConverter.ToInt32( d, 4 ), minor = BitConverter.ToInt32( d, 8 );
 		int headerSize = BitConverter.ToInt32( d, 12 );
@@ -172,10 +183,23 @@ static class Vtf
 		var size = Size( format, width, height );
 		offset += size * Math.Clamp( face, 0, faces - 1 );
 		if ( offset + size > d.Length ) throw new InvalidDataException( "VTF is truncated" );
-		var rgba = ToRgba( d.AsSpan( (int)offset, (int)size ), format, width, height );
-		var hasAlpha = (flags & (FlagOneBitAlpha | FlagEightBitAlpha)) != 0
-			|| format is DXT3 or DXT5 or BGRA8888 or RGBA8888 or ABGR8888 or ARGB8888 or BGRA4444 or BGRA5551 or IA88 or A8 or DXT1_ONEBITALPHA;
-		return new Image( width, height, rgba, hasAlpha, envmap, flags );
+		return (offset, size, width, height, format, flags, envmap);
+	}
+
+	/// <summary>A texture with the copies (mips) the game has of it, untouched: smallest first, as both Source and s&box keep
+	/// them. Compressed ones stay as they are, the others become RGBA8888.</summary>
+	public static (string Format, int W, int H, int Mips, bool HasAlpha, byte[] Data) Raw( byte[] d )
+	{
+		var size = Sizes( d ) ?? throw new InvalidDataException( "Not a VTF" );
+		var full = Locate( d, 0, 0 );
+		var name = full.Format switch { DXT1 or DXT1_ONEBITALPHA => "dxt1", DXT3 => "dxt3", DXT5 => "dxt5", _ => "rgba" };
+		var data = new MemoryStream();
+		for ( var mip = size.Mips - 1; mip >= 0; mip-- )
+		{
+			var at = Locate( d, 0, mip );
+			data.Write( name == "rgba" ? Decode( d, 0, mip ).Rgba : d.AsSpan( (int)at.Offset, (int)at.Size ) );
+		}
+		return (name, size.W, size.H, size.Mips, HasAlpha( full.Format, full.Flags ), data.ToArray());
 	}
 
 	static byte[] ToRgba( ReadOnlySpan<byte> s, int format, int w, int h )

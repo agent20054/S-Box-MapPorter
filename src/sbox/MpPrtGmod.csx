@@ -80,10 +80,10 @@ public sealed class MpPrtGmodData
 		if ( name == "-" ) return none;
 		Texture t;
 		if ( textures.TryGetValue( name, out t ) ) return t;
-		// format_width_height_mips in the file's name; its pixels are the game's own, mips and all
+		// format_width_height_mips in the file's name; its pixels are the game's own, mips and all (only a static texture keeps those)
 		string[] p = name.Split( '_' );
 		ImageFormat format = p[1] == "dxt1" ? ImageFormat.DXT1_ONEBITALPHA : p[1] == "dxt3" ? ImageFormat.DXT3 : p[1] == "dxt5" ? ImageFormat.DXT5 : ImageFormat.RGBA8888;
-		t = Texture.Create( p[2].ToInt(), p[3].ToInt(), format ).WithMips( p[4].ToInt() ).WithData( FileSystem.Mounted.ReadAllBytes( folder + "/" + name + ".txt" ).ToArray() ).Finish();
+		t = Texture.Create( p[2].ToInt(), p[3].ToInt(), format ).WithStaticUsage().WithMips( p[4].ToInt() ).WithData( FileSystem.Mounted.ReadAllBytes( folder + "/" + name + ".txt" ).ToArray() ).Finish();
 		if ( t == null ) t = none;
 		textures[name] = t;
 		return t;
@@ -95,7 +95,7 @@ public sealed class MpPrtGmodData
 		if ( cubes[index] == null )
 		{
 			string[] p = cubeLines[index].Split( ' ' );
-			cubes[index] = Texture.CreateCube( p[0].ToInt(), p[0].ToInt(), ImageFormat.RGBA8888 ).WithMips( p[1].ToInt() ).WithData( FileSystem.Mounted.ReadAllBytes( folder + "/cube_" + index + ".txt" ).ToArray() ).Finish();
+			cubes[index] = Texture.CreateCube( p[0].ToInt(), p[0].ToInt(), ImageFormat.RGBA8888 ).WithStaticUsage().WithMips( p[1].ToInt() ).WithData( FileSystem.Mounted.ReadAllBytes( folder + "/cube_" + index + ".txt" ).ToArray() ).Finish();
 		}
 		return cubes[index];
 	}

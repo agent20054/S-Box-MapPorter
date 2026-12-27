@@ -2146,11 +2146,16 @@ public class MpPrtFade : MpPrtEntity
 	}
 }
 
-/// <summary>A named light the map switches (light, light_spot with TurnOn/TurnOff): GMod keeps its light in a
-/// separate lightmap style, so here it is a realtime light, on or off.</summary>
+/// <summary>A named light the map switches (light, light_spot with TurnOn/TurnOff). GMod keeps its light apart, in a light
+/// style of its own. One that starts on is in the map's light (Style says which), and is taken out of that when it is
+/// turned off; one that starts off is a realtime light.</summary>
 public class MpPrtLight : MpPrtEntity
 {
 	[Property] public bool StartOn { get; set; } = true;
+	/// <summary>The light style it is in the map's light with, 0 for a realtime light.</summary>
+	[Property] public int Style { get; set; }
+	[Property] public string Folder { get; set; } = "";
+	[Property] public string Stamp { get; set; } = "";
 
 	bool started;
 	bool on = true;
@@ -2166,6 +2171,22 @@ public class MpPrtLight : MpPrtEntity
 	{
 		on = v;
 		foreach ( Light l in GameObject.Components.GetAll<Light>( FindMode.EverythingInSelf ) ) l.Enabled = v;
+		if ( Style == 0 ) return;
+		SwitchMap( v );
+		foreach ( MpPrtAmbientProbes p in Scene.GetAllComponents<MpPrtAmbientProbes>() ) p.Switch( Style, v );
+	}
+
+	void SwitchMap( bool v )
+	{
+		MpPrtGmodData data = MpPrtGmodData.Of( Folder, Stamp );
+		if ( data != null ) data.Switch( Style, v );
+	}
+
+	/// <summary>The editor draws from the same data: it gets the light back when the game stops.</summary>
+	protected override void OnDestroy()
+	{
+		if ( started && Style != 0 && on != StartOn ) SwitchMap( StartOn );
+		base.OnDestroy();
 	}
 
 	public override void HandleInput( string input, string param, GameObject activator )

@@ -23,6 +23,11 @@ public sealed class MpPrtGmodData
 	Texture white;
 	Texture flat;
 	Texture noCube;
+	// a place in the lightmap or the vertex light for every few lights the map can turn off together: "l x y w h styles"
+	string[] switchLines;
+	int[] switchStates;
+	readonly Dictionary<string, byte[]> switchFiles = new Dictionary<string, byte[]>();
+	readonly HashSet<int> stylesOff = new HashSet<int>();
 	readonly Dictionary<string, Texture> textures = new Dictionary<string, Texture>();
 
 	/// <summary>The map's data, read again when the map was converted again (its stamp changed).</summary>
@@ -64,6 +69,14 @@ public sealed class MpPrtGmodData
 		meshLines = new string[meshCount];
 		for ( int i = 0; i < meshCount; i++ ) meshLines[i] = lines[1 + cubeCount + materialCount + i];
 		models = new Model[meshCount];
+		int switchCount = head[8].ToInt();
+		switchLines = new string[switchCount];
+		switchStates = new int[switchCount];
+		for ( int i = 0; i < switchCount; i++ )
+		{
+			switchLines[i] = lines[1 + cubeCount + materialCount + meshCount + i];
+			switchStates[i] = (1 << switchLines[i].Split( ' ' )[5].Split( ',' ).Length) - 1;
+		}
 
 		lightmap = Texture.Create( lightW, lightH, ImageFormat.RGBA8888 ).WithData( FileSystem.Mounted.ReadAllBytes( folder + "/lightmap.txt" ).ToArray() ).Finish();
 		vertexLight = Texture.Create( vertW, vertH, ImageFormat.RGBA8888 ).WithData( FileSystem.Mounted.ReadAllBytes( folder + "/vertexlight.txt" ).ToArray() ).Finish();
@@ -73,6 +86,49 @@ public sealed class MpPrtGmodData
 		flat = Texture.Create( 1, 1, ImageFormat.RGBA8888 ).WithData( new byte[] { 128, 128, 255, 255 } ).Finish();
 		noCube = Texture.CreateCube( 1, 1, ImageFormat.RGBA8888 ).WithData( new byte[24] ).Finish();
 		return true;
+	}
+
+	/// <summary>Turns a light of the map on or off, by its light style: the places it reaches get the light the engine
+	/// would add up for them, which MapPorter worked out for every combination.</summary>
+	public void Switch( int style, bool on )
+	{
+		if ( on ? !stylesOff.Remove( style ) : !stylesOff.Add( style ) ) return;
+		bool world = false, props = false;
+		for ( int i = 0; i < switchLines.Length; i++ )
+		{
+			string[] p = switchLines[i].Split( ' ' );
+			string[] styles = p[5].Split( ',' );
+			int state = 0;
+			for ( int s = 0; s < styles.Length; s++ ) if ( !stylesOff.Contains( styles[s].ToInt() ) ) state |= 1 << s;
+			if ( state == switchStates[i] ) continue;
+			switchStates[i] = state;
+			// a .tga picture of the part that switches, with this rectangle's new light copied in
+			byte[] whole = SwitchFile( p[0] ), part = SwitchFile( i + "_" + state );
+			int x = p[1].ToInt(), y = p[2].ToInt(), w = p[3].ToInt() * 3, h = p[4].ToInt();
+			int stride = (whole[12] + whole[13] * 256) * 3;
+			if ( w == stride ) Array.Copy( part, 0, whole, 18 + y * stride, w * h );
+			else for ( int row = 0; row < h; row++ ) Array.Copy( part, row * w, whole, 18 + (y + row) * stride + x * 3, w );
+			if ( p[0] == "l" ) world = true; else props = true;
+		}
+		if ( world ) Upload( lightmap, SwitchFile( "l" ) );
+		if ( props ) Upload( vertexLight, SwitchFile( "v" ) );
+	}
+
+	byte[] SwitchFile( string name )
+	{
+		byte[] bytes;
+		if ( switchFiles.TryGetValue( name, out bytes ) ) return bytes;
+		bytes = FileSystem.Mounted.ReadAllBytes( folder + "/switch_" + name + ".txt" ).ToArray();
+		switchFiles[name] = bytes;
+		return bytes;
+	}
+
+	/// <summary>Replaces the top left corner of a texture, the only part a script can reach.</summary>
+	static void Upload( Texture texture, byte[] tga )
+	{
+		Bitmap picture = Bitmap.CreateFromBytes( tga );
+		texture.Update( picture );
+		picture.Dispose();
 	}
 
 	Texture TextureOf( string name, Texture none )

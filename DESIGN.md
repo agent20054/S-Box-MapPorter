@@ -371,6 +371,22 @@ writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does th
 - **Fog:** the volume that makes water murky is a `Fog` too. Only one with an `MpPrtFog` beside it is the map's.
 - **Checked in play mode** on rp_republic_base against GMod screenshots from the same places. Difference per colour channel (0-255), median:
   hall 1, courtyard 2, reactor 3, brig 3.
-- **Limits:** a switchable light that starts on keeps its light on the walls when it is turned off. Mirrors leave out glows. After play mode
+- **Limits:** mirrors leave out glows. After play mode
   s&box's editor view stops drawing glows and colour correction until the tab is opened again (`Scene.Camera` is null in a scene
   without a camera of its own); the game isn't affected.
+
+## v143 (2026-12-27): switches for lights that start on
+
+- vrad keeps each named light's light apart (light styles 32 and up). v142 added the ones that start on to the lightmap and left
+  their switches without anything to switch.
+- Faces, and props, that share switchable lights now lie together in one rectangle of the lightmap (or whole rows of the vertex
+  light). For each rectangle there is a file for every on/off combination, `switch_<number>_<state>.txt` (state: a bit per light,
+  in the order `index.txt` lists the styles), added up as the engine does. A script can only
+  replace the top left corner of a texture (`Texture.Update( Bitmap )`; the overloads that take bytes are closed to scripts), so all
+  the rectangles are in one block there, kept as a .tga file in memory (`switch_l`, `switch_v`) that a switch copies them into.
+  A prop follows at most five switchable lights; fainter ones stay on for it.
+- Ambient probes (players, moving things): each light's share is a block of its own in `ambient.txt`, and the volume adds up
+  those that are on.
+- `MpPrtLight` has the style, and gives the light back when the game stops, because the editor draws from the same data.
+- **Video memory:** measured in the editor's `devtools vram`. Maps with the lighting from before v142 load three empty 4096
+  textures and three 2048 ones each (320 MiB per map); v142 and later don't use them.

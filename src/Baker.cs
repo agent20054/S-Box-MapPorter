@@ -1254,7 +1254,7 @@ static class Baker
 					var sf = src.TryGetValue( "spawnflags", out var sfv ) && int.TryParse( sfv[0], out var sfi ) ? sfi : 0;
 					go["Name"] = $"{src["classname"][0]} ({src["targetname"][0]})";
 					var startOn = (sf & 1) == 0;
-					AddComponent( go, Component( "MpPrtLight", ("TargetName", src["targetname"][0]), ("StartOn", startOn) ) );
+					AddComponent( go, Component( "MpPrtLight", ("TargetName", src["targetname"][0]), ("StartOn", startOn), ("Style", 0), ("Folder", ""), ("Stamp", "") ) );
 					AddChild( lightsGo, go );
 					switched++;
 					if ( startOn && lightmapMeshes is not null && gmLight is { HasData: true } )
@@ -1265,6 +1265,7 @@ static class Baker
 						if ( gmod is not null )
 						{
 							var lamps = (JsonArray)go["Components"]!;
+							gmod.Switch( lamps.OfType<JsonObject>().First( c => c["__type"]!.GetValue<string>() == "MpPrtLight" ), l.Style );
 							foreach ( var lamp in lamps.OfType<JsonObject>().Where( c => c["__type"]!.GetValue<string>().StartsWith( "Sandbox." ) ).ToList() ) lamps.Remove( lamp );
 						}
 						else foreach ( var comp in (JsonArray)go["Components"]! ) comp!["BakeLightIndex"] = lightCount % 255;
@@ -1403,6 +1404,8 @@ static class Baker
 		// a switchable light that starts off gives models nothing; it's a realtime light once the map turns it on
 		mlights = mlights.Where( l => gmLight!.OnStyles.Contains( l.Style ) ).ToArray();
 		var direct = mlights.Length > 0 ? new ModelLighting( world, mlights, gmLight!.Hdr ) : null;
+		// each light the map can turn off, by itself: what players and moving things lose when it does
+		var switchLights = gmod is null ? null : mlights.Where( l => l.Style >= GmodLighting.FirstSwitchable ).GroupBy( l => l.Style ).ToDictionary( g => g.Key, g => new ModelLighting( world, g.ToArray(), gmLight!.Hdr ) );
 		foreach ( var rope in ropes )
 		{
 			if ( mats.RopeTexture( rope.Material ) is not { } rtex ) { skipped["rope (material missing)"] = skipped.GetValueOrDefault( "rope (material missing)" ) + 1; continue; }
@@ -1663,7 +1666,7 @@ static class Baker
 					thr.Add( (c - half, c + half) );
 				}
 				if ( gmLight is not null ) propGrids.AddRange( MoverGrids( bakedMovers, moverCentres, gmLight, world, w ) );
-				var blocks = AmbientProbes.Write( leafAmb, direct, world, playMin, playMax, ambPath, w, thresholds: thr, props: propGrids );
+				var blocks = AmbientProbes.Write( leafAmb, direct, world, playMin, playMax, ambPath, w, thresholds: thr, props: propGrids, switches: switchLights );
 				var ambStamp = blocks is null ? "" : Convert.ToHexString( System.IO.Hashing.XxHash64.Hash( File.ReadAllBytes( ambPath ) ) );
 				var bi = 0;
 				foreach ( var b in blocks ?? [] )
@@ -1673,7 +1676,7 @@ static class Baker
 					var bc = (b.Mins + b.Maxs) / 2;
 					var bGo = GameObject( $"ambient_{bi++}", bc, Quaternion.Identity );
 					AddComponent( bGo, Component( "Sandbox.LightProbeVolume", ("Bounds", new JsonObject { ["Mins"] = V3( b.Mins - bc ), ["Maxs"] = V3( b.Maxs - bc ) }), ("Priority", b.Priority) ) );
-					AddComponent( bGo, Component( "MpPrtAmbientProbes", ("DataPath", ambRel), ("Stamp", ambStamp), ("Cells", b.N), ("Offset", b.Offset) ) );
+					AddComponent( bGo, Component( "MpPrtAmbientProbes", ("DataPath", ambRel), ("Stamp", ambStamp), ("Cells", b.N), ("Offset", b.Offset), ("Switched", b.Switched) ) );
 					AddChild( probesGo, bGo );
 				}
 			}

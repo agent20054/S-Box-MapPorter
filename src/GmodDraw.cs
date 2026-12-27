@@ -71,12 +71,19 @@ sealed class GmodDraw
 	readonly List<(Vector3 Position, int Id)> placedCubes = [];
 	readonly Dictionary<string, (string Name, bool HasAlpha)?> textures = new( StringComparer.Ordinal );
 	readonly HashSet<string> written = new( StringComparer.OrdinalIgnoreCase );
-	readonly List<JsonObject> components = [];
+	readonly List<JsonObject> components = [], switches = [];
 	int vertexCount;
 
 	const int VertexLightWidth = 4096;
 	int atlasWidth = 4096, atlasHeight;
 	readonly Dictionary<int, (int X, int Y)> atlas = [];
+
+	/// <summary>The faces that share switchable lights lie together in one rectangle of the lightmap. All those rectangles are in one
+	/// block in its corner, because the corner of a texture is all that an s&box script can replace.</summary>
+	sealed record SwitchedFaces( int[] Styles, List<int> Faces ) { public int X, Y, W, H; }
+	readonly List<SwitchedFaces> switchedFaces = [];
+	readonly List<string> switchLines = [];
+	(int W, int H) switchedBlock;
 
 	public GmodDraw( Bsp bsp, BspWorld world, GmodLighting light, MaterialConverter materials, Func<string, byte[]?> read, string assets )
 	{
@@ -222,20 +229,47 @@ sealed class GmodDraw
 
 	void LayOutLightmaps()
 	{
-		var faces = Enumerable.Range( 0, world.Faces.Length ).Where( light.Has ).Select( f => (Face: f, Size: light.LuxelCount( f )) ).OrderByDescending( f => f.Size.H ).ThenBy( f => f.Face ).ToList();
+		var faces = Enumerable.Range( 0, world.Faces.Length ).Where( light.Has ).ToList();
+		// a rectangle for every set of switchable lights, laid out inside first, then placed as if it were one face
+		var inside = new Dictionary<int, (int X, int Y)>();
+		foreach ( var set in faces.Where( f => light.SwitchableStyles( f ).Length > 0 ).GroupBy( f => string.Join( ',', light.SwitchableStyles( f ) ) ).OrderBy( g => g.Key, StringComparer.Ordinal ) )
+		{
+			var group = new SwitchedFaces( light.SwitchableStyles( set.First() ), set.ToList() );
+			var sizes = group.Faces.Select( f => (f, light.LuxelCount( f )) ).ToList();
+			var wide = Math.Max( sizes.Max( i => i.Item2.W ), (int)MathF.Ceiling( MathF.Sqrt( sizes.Sum( i => i.Item2.W * i.Item2.H ) ) ) );
+			(group.W, group.H) = Shelves( sizes, wide, inside );
+			switchedFaces.Add( group );
+		}
+		var groups = switchedFaces.Select( ( g, i ) => (i, (g.W, g.H)) ).ToList();
+		var corners = new Dictionary<int, (int X, int Y)>();
+		if ( groups.Count > 0 ) switchedBlock = Shelves( groups, Math.Max( groups.Max( g => g.Item2.W ), (int)MathF.Ceiling( MathF.Sqrt( groups.Sum( g => g.Item2.W * g.Item2.H ) ) ) ), corners );
+		foreach ( var (i, at) in corners )
+		{
+			(switchedFaces[i].X, switchedFaces[i].Y) = at;
+			foreach ( var f in switchedFaces[i].Faces ) inside[f] = (at.X + inside[f].X, at.Y + inside[f].Y);
+		}
+		var items = faces.Where( f => !inside.ContainsKey( f ) ).Select( f => (f, light.LuxelCount( f )) ).ToList();
 		for ( ; ; atlasWidth *= 2 )
 		{
 			atlas.Clear();
-			int x = 0, y = 0, row = 0;
-			foreach ( var (face, size) in faces )
-			{
-				if ( x + size.W > atlasWidth ) { x = 0; y += row; row = 0; }
-				atlas[face] = (x, y);
-				x += size.W; row = Math.Max( row, size.H );
-			}
-			atlasHeight = Math.Max( 1, y + row );
+			atlasHeight = Math.Max( 1, Shelves( items, atlasWidth, atlas, switchedBlock ).H );
 			if ( atlasHeight <= atlasWidth || atlasWidth >= 16384 ) break;
 		}
+		foreach ( var (f, at) in inside ) atlas[f] = at;
+	}
+
+	/// <summary>Puts rectangles in rows, the tallest first, around what is in the corner already. Returns the size of what they fill.</summary>
+	static (int W, int H) Shelves( List<(int Id, (int W, int H) Size)> items, int width, Dictionary<int, (int X, int Y)> places, (int W, int H) corner = default )
+	{
+		int x = corner.W, y = 0, row = 0, right = corner.W;
+		foreach ( var (id, size) in items.OrderByDescending( i => i.Size.H ).ThenBy( i => i.Id ) )
+		{
+			var left = y < corner.H ? corner.W : 0;
+			if ( x > left && x + size.W > width ) { y += row; row = 0; x = y < corner.H ? corner.W : 0; }
+			places[id] = (x, y);
+			x += size.W; row = Math.Max( row, size.H ); right = Math.Max( right, x );
+		}
+		return (right, Math.Max( corner.H, y + row ));
 	}
 
 	Vector4 LightmapUv( int face, Vector3 at ) => face >= 0 && light.Has( face ) ? AtlasUv( face, light.LuxelPosition( face, at ) ) : Vector4.Zero;
@@ -246,6 +280,13 @@ sealed class GmodDraw
 	byte[] LightmapPixels()
 	{
 		var pixels = new byte[atlasWidth * atlasHeight * 4];
+		Parallel.ForEach( atlas, entry => FacePixels( entry.Key, light.OnStyles, pixels, atlasWidth, entry.Value.X, entry.Value.Y ) );
+		return pixels;
+	}
+
+	/// <summary>Writes a face's light, with these styles on, into a picture.</summary>
+	void FacePixels( int face, IReadOnlySet<int> on, byte[] pixels, int width, int left, int top )
+	{
 		// the engine keeps an LDR lightmap in 8 bits as pow( light, 1 / 2.2 ) / 2, and its shader reads that as sRGB. HDR light is
 		// linear and has no such detour, so it is stored to come out as it is
 		byte Store( float v )
@@ -254,18 +295,63 @@ sealed class GmodDraw
 			v = MathF.Max( v, 0 ) / 4.5947934f;
 			return (byte)Math.Clamp( (int)((v <= 0.0031308f ? v * 12.92f : 1.055f * MathF.Pow( v, 1 / 2.4f ) - 0.055f) * 255 + 0.5f), 0, 255 );
 		}
-		Parallel.ForEach( atlas, entry =>
+		var (w, h) = light.LuxelCount( face );
+		for ( var y = 0; y < h; y++ )
+			for ( var x = 0; x < w; x++ )
+			{
+				var v = light.LuxelAt( face, x, y, on );
+				var o = ((top + y) * width + left + x) * 4;
+				pixels[o] = Store( v.X ); pixels[o + 1] = Store( v.Y ); pixels[o + 2] = Store( v.Z ); pixels[o + 3] = 255;
+			}
+	}
+
+	// ---- switchable lights
+
+	/// <summary>What is on in one state of a few switchable lights (a bit each); every other light that starts on stays on.</summary>
+	HashSet<int> StateOf( int[] styles, int state ) => light.OnStyles.Where( s => Array.IndexOf( styles, s ) is var i && (i < 0 || (state >> i & 1) != 0) ).ToHashSet();
+
+	/// <summary>Notes a rectangle of the lightmap ("l") or of the vertex light ("v") that these lights change, with a file for
+	/// every combination of them, made exactly as the engine adds them up.</summary>
+	void Switched( string kind, int x, int y, int w, int h, int[] styles, Func<IReadOnlySet<int>, byte[]> pixels )
+	{
+		for ( var state = 0; state < 1 << styles.Length; state++ ) Write( $"switch_{switchLines.Count}_{state}", Bgr( pixels( StateOf( styles, state ) ), w, w, h ) );
+		switchLines.Add( $"{kind} {x} {y} {w} {h} {string.Join( ',', styles )}" );
+	}
+
+	/// <summary>The corner of a picture as a .tga file: the one kind of picture an s&box script can make out of bytes and get back
+	/// exactly. The files above hold the same pixels, to be copied into it.</summary>
+	void Corner( string name, byte[] pixels, int width, int w, int h )
+	{
+		if ( w * h == 0 ) return;
+		byte[] header = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte)w, (byte)(w >> 8), (byte)h, (byte)(h >> 8), 24, 0x20];
+		Write( name, [.. header, .. Bgr( pixels, width, w, h )] );
+	}
+
+	static byte[] Bgr( byte[] pixels, int width, int w, int h )
+	{
+		var bgr = new byte[w * h * 3];
+		for ( var y = 0; y < h; y++ )
+			for ( var x = 0; x < w; x++ )
+			{
+				int from = (y * width + x) * 4, to = (y * w + x) * 3;
+				(bgr[to], bgr[to + 1], bgr[to + 2]) = (pixels[from + 2], pixels[from + 1], pixels[from]);
+			}
+		return bgr;
+	}
+
+	void SwitchedLightmaps()
+	{
+		foreach ( var g in switchedFaces )
 		{
-			var (w, h) = light.LuxelCount( entry.Key );
-			for ( var y = 0; y < h; y++ )
-				for ( var x = 0; x < w; x++ )
-				{
-					var v = light.LuxelAt( entry.Key, x, y );
-					var o = ((entry.Value.Y + y) * atlasWidth + entry.Value.X + x) * 4;
-					pixels[o] = Store( v.X ); pixels[o + 1] = Store( v.Y ); pixels[o + 2] = Store( v.Z ); pixels[o + 3] = 255;
-				}
-		} );
-		return pixels;
+			var styles = g.Styles.Where( light.OnStyles.Contains ).ToArray();
+			if ( styles.Length == 0 ) continue;
+			Switched( "l", g.X, g.Y, g.W, g.H, styles, on =>
+			{
+				var pixels = new byte[g.W * g.H * 4];
+				foreach ( var f in g.Faces ) FacePixels( f, on, pixels, g.W, atlas[f].X - g.X, atlas[f].Y - g.Y );
+				return pixels;
+			} );
+		}
 	}
 
 	// ---- materials
@@ -504,6 +590,13 @@ sealed class GmodDraw
 		return [data, Baker.Component( "Sandbox.ModelRenderer", ("Model", null), ("RenderType", renderType), ("Tint", tint) )];
 	}
 
+	/// <summary>Registers the switch of a light whose light is in these files.</summary>
+	public void Switch( JsonObject component, int style )
+	{
+		(component["Style"], component["Folder"]) = (style, folder);
+		switches.Add( component );
+	}
+
 	/// <summary>Registers a component that was copied from one this made.</summary>
 	public void Copied( JsonObject component, int mesh )
 	{
@@ -620,64 +713,105 @@ sealed class GmodDraw
 
 	// ---- the light of models
 
+	// more lights than this on one prop, and the faintest stay on: every combination of them is a file
+	const int MostSwitched = 5;
+
 	byte[] VertexLightPixels( LeafAmbient? ambient, ModelLighting? lights, out int height, out int fromMap )
 	{
-		height = Math.Max( 1, (vertexCount + VertexLightWidth - 1) / VertexLightWidth );
+		// props that share switchable lights get rows of their own, at the top, so that a switch only has to replace those
+		var switches = new int[lit.Count][];
+		Parallel.For( 0, lit.Count, i => switches[i] = (lights?.LightsAt( lit[i].Origin ) ?? []).Where( l => l.L.Style >= GmodLighting.FirstSwitchable ).GroupBy( l => l.L.Style )
+			.OrderByDescending( g => g.Sum( l => l.Color.X + l.Color.Y + l.Color.Z ) ).Take( MostSwitched ).Select( g => g.Key ).Order().ToArray() );
+		var moved = new Dictionary<int, int>();
+		var groups = new List<(int[] Styles, List<Lit> Items, int Row, int Rows)>();
+		var next = 0;
+		foreach ( var set in Enumerable.Range( 0, lit.Count ).GroupBy( i => string.Join( ',', switches[i] ) ).OrderBy( g => g.Key == "" ).ThenBy( g => g.Key, StringComparer.Ordinal ) )
+		{
+			var items = new List<Lit>();
+			var first = next;
+			foreach ( var i in set )
+			{
+				moved[lit[i].First] = next;
+				items.Add( lit[i] with { First = next } );
+				next += lit[i].Shape.Vertices.Length;
+			}
+			var styles = switches[set.First()];
+			next = (next + VertexLightWidth - 1) / VertexLightWidth * VertexLightWidth;
+			groups.Add( (styles, items, first / VertexLightWidth, (next - first) / VertexLightWidth) );
+		}
+		foreach ( var c in components ) if ( moved.TryGetValue( c["Light"]!.GetValue<int>(), out var to ) ) c["Light"] = to;
+		height = Math.Max( 1, next / VertexLightWidth );
 		var pixels = new byte[VertexLightWidth * height * 4];
 		var stored = 0;
-		Parallel.ForEach( lit, item =>
+		foreach ( var g in groups )
 		{
-			void Store( int vertex, Vector3 v )
+			Parallel.ForEach( g.Items, item => { if ( PropPixels( item, ambient, lights, light.OnStyles, pixels, 0 ) ) Interlocked.Increment( ref stored ); } );
+			if ( g.Styles.Length == 0 ) continue;
+			Switched( "v", 0, g.Row, VertexLightWidth, g.Rows, g.Styles, on =>
 			{
-				byte One( float c ) => (byte)Math.Clamp( (int)(MathF.Pow( MathF.Max( c, 0 ), 1 / 2.2f ) * 127.5f + 0.5f), 0, 255 );
-				var o = (item.First + vertex) * 4;
-				pixels[o] = One( v.X ); pixels[o + 1] = One( v.Y ); pixels[o + 2] = One( v.Z ); pixels[o + 3] = 255;
-			}
-			var shape = item.Shape;
-			(Vector3 P, Vector3 N) At( int i ) => (item.Position + Vector3.Transform( shape.Vertices[i].P * item.Scale, item.Rotation ), Vector3.Transform( shape.Vertices[i].N, item.Rotation ));
-			if ( item.VertexLight is { } vhv && Matches( vhv, shape ) )
-			{
-				Interlocked.Increment( ref stored );
-				// switchable lights aren't in it: the engine adds those that are on
-				var switched = lights?.LightsAt( item.Origin ).Where( l => l.L.Style != 0 ).Select( l => l.L ).ToArray() ?? [];
-				for ( var g = 0; g < shape.Groups.Count; g++ )
-				{
-					var (_, count, first) = shape.Groups[g];
-					if ( first < 0 ) continue;
-					var data = BitConverter.ToInt32( vhv, 40 + g * 28 + 8 );
-					for ( var i = 0; i < count; i++ )
-					{
-						var o = data + i * 4;
-						if ( switched.Length == 0 )
-						{
-							var to = (item.First + first + i) * 4;
-							pixels[to] = vhv[o + 2]; pixels[to + 1] = vhv[o + 1]; pixels[to + 2] = vhv[o]; pixels[to + 3] = 255;
-							continue;
-						}
-						static float Lin( byte b ) => MathF.Pow( b * 2 / 255f, 2.2f );
-						var (p, n) = At( first + i );
-						Store( first + i, switched.Aggregate( new Vector3( Lin( vhv[o + 2] ), Lin( vhv[o + 1] ), Lin( vhv[o] ) ), ( sum, l ) => sum + Shine( l, p, n, false ) ) );
-					}
-				}
-				return;
-			}
-			var cube = new Vector3[6];
-			if ( ambient is not null && !ambient.Sample( item.Origin, cube, 0 ) ) ambient.Sample( world.OpenNear( item.Origin ), cube, 0 );
-			var near = lights?.LightsAt( item.Origin ).OrderByDescending( l => MathF.Max( l.Color.X, MathF.Max( l.Color.Y, l.Color.Z ) ) ).ToList() ?? [];
-			// the four strongest light each vertex, the rest go into the ambient cube
-			foreach ( var l in near.Skip( 4 ) ) ModelLighting.Add( cube, 0, l.Dir, l.Color );
-			var strong = near.Take( 4 ).Select( l => l.L ).ToArray();
-			for ( var i = 0; i < shape.Vertices.Length; i++ )
-			{
-				var (p, n) = At( i );
-				var sq = n * n;
-				var sum = cube[n.X >= 0 ? 0 : 3] * sq.X + cube[n.Y >= 0 ? 1 : 4] * sq.Y + cube[n.Z >= 0 ? 2 : 5] * sq.Z;
-				foreach ( var l in strong ) sum += Shine( l, p, n, shape.Vertices[i].HalfLambert );
-				Store( i, sum );
-			}
-		} );
+				var part = new byte[VertexLightWidth * g.Rows * 4];
+				Parallel.ForEach( g.Items, item => PropPixels( item, ambient, lights, on, part, g.Row * VertexLightWidth ) );
+				return part;
+			} );
+		}
+		Corner( "switch_v", pixels, VertexLightWidth, VertexLightWidth, groups.Where( g => g.Styles.Length > 0 ).Sum( g => g.Rows ) );
 		fromMap = stored;
 		return pixels;
+	}
+
+	/// <summary>Writes the light of one prop's vertices with these light styles on, into a picture that starts at vertex `start`.
+	/// Returns whether it is the light the map stores for the prop.</summary>
+	bool PropPixels( Lit item, LeafAmbient? ambient, ModelLighting? lights, IReadOnlySet<int> on, byte[] pixels, int start )
+	{
+		void Store( int vertex, Vector3 v )
+		{
+			byte One( float c ) => (byte)Math.Clamp( (int)(MathF.Pow( MathF.Max( c, 0 ), 1 / 2.2f ) * 127.5f + 0.5f), 0, 255 );
+			var o = (item.First - start + vertex) * 4;
+			pixels[o] = One( v.X ); pixels[o + 1] = One( v.Y ); pixels[o + 2] = One( v.Z ); pixels[o + 3] = 255;
+		}
+		var shape = item.Shape;
+		(Vector3 P, Vector3 N) At( int i ) => (item.Position + Vector3.Transform( shape.Vertices[i].P * item.Scale, item.Rotation ), Vector3.Transform( shape.Vertices[i].N, item.Rotation ));
+		var reach = lights?.LightsAt( item.Origin ).Where( l => on.Contains( l.L.Style ) ).ToList() ?? [];
+		if ( item.VertexLight is { } vhv && Matches( vhv, shape ) )
+		{
+			// switchable lights aren't in it: the engine adds those that are on
+			var switched = reach.Where( l => l.L.Style != 0 ).Select( l => l.L ).ToArray();
+			for ( var g = 0; g < shape.Groups.Count; g++ )
+			{
+				var (_, count, first) = shape.Groups[g];
+				if ( first < 0 ) continue;
+				var data = BitConverter.ToInt32( vhv, 40 + g * 28 + 8 );
+				for ( var i = 0; i < count; i++ )
+				{
+					var o = data + i * 4;
+					if ( switched.Length == 0 )
+					{
+						var to = (item.First - start + first + i) * 4;
+						pixels[to] = vhv[o + 2]; pixels[to + 1] = vhv[o + 1]; pixels[to + 2] = vhv[o]; pixels[to + 3] = 255;
+						continue;
+					}
+					static float Lin( byte b ) => MathF.Pow( b * 2 / 255f, 2.2f );
+					var (p, n) = At( first + i );
+					Store( first + i, switched.Aggregate( new Vector3( Lin( vhv[o + 2] ), Lin( vhv[o + 1] ), Lin( vhv[o] ) ), ( sum, l ) => sum + Shine( l, p, n, false ) ) );
+				}
+			}
+			return true;
+		}
+		var cube = new Vector3[6];
+		if ( ambient is not null && !ambient.Sample( item.Origin, cube, 0 ) ) ambient.Sample( world.OpenNear( item.Origin ), cube, 0 );
+		var near = reach.OrderByDescending( l => MathF.Max( l.Color.X, MathF.Max( l.Color.Y, l.Color.Z ) ) ).ToList();
+		// the four strongest light each vertex, the rest go into the ambient cube
+		foreach ( var l in near.Skip( 4 ) ) ModelLighting.Add( cube, 0, l.Dir, l.Color );
+		var strong = near.Take( 4 ).Select( l => l.L ).ToArray();
+		for ( var i = 0; i < shape.Vertices.Length; i++ )
+		{
+			var (p, n) = At( i );
+			var sq = n * n;
+			var sum = cube[n.X >= 0 ? 0 : 3] * sq.X + cube[n.Y >= 0 ? 1 : 4] * sq.Y + cube[n.Z >= 0 ? 2 : 5] * sq.Z;
+			foreach ( var l in strong ) sum += Shine( l, p, n, shape.Vertices[i].HalfLambert );
+			Store( i, sum );
+		}
+		return false;
 	}
 
 	static Vector3 Shine( BspWorld.WorldLight l, Vector3 p, Vector3 n, bool halfLambert )
@@ -706,12 +840,15 @@ sealed class GmodDraw
 	/// <summary>Writes everything, once all of the map has been asked for and the lights that are on are known.</summary>
 	public void Finish( LeafAmbient? ambient, ModelLighting? lights, Action<string> log )
 	{
-		Write( "lightmap", LightmapPixels() );
+		var lightmap = LightmapPixels();
+		Write( "lightmap", lightmap );
+		Corner( "switch_l", lightmap, atlasWidth, switchedBlock.W, switchedBlock.H );
+		SwitchedLightmaps();
 		Write( "vertexlight", VertexLightPixels( ambient, lights, out var vertexLightHeight, out var fromMap ) );
 		for ( var i = 0; i < cubes.Count; i++ ) Write( $"cube_{i}", cubes[i].Data );
 		long triangles = 0;
 		var index = new StringBuilder();
-		index.Append( $"1 {atlasWidth} {atlasHeight} {VertexLightWidth} {vertexLightHeight} {cubes.Count} {materialLines.Count} {meshes.Count}\n" );
+		index.Append( $"1 {atlasWidth} {atlasHeight} {VertexLightWidth} {vertexLightHeight} {cubes.Count} {materialLines.Count} {meshes.Count} {switchLines.Count}\n" );
 		foreach ( var c in cubes ) index.Append( $"{c.Size} {c.Mips}\n" );
 		foreach ( var m in materialLines ) index.Append( m ).Append( '\n' );
 		for ( var i = 0; i < meshes.Count; i++ )
@@ -726,12 +863,13 @@ sealed class GmodDraw
 			MemoryMarshal.AsBytes( m.Indices.AsSpan() ).CopyTo( bytes.AsSpan( bytes.Length - m.Indices.Length * 4 ) );
 			Write( $"mesh_{i}", bytes );
 		}
+		foreach ( var l in switchLines ) index.Append( l ).Append( '\n' );
 		Write( "index", Encoding.UTF8.GetBytes( index.ToString() ) );
 		foreach ( var old in Directory.GetFiles( Path.Combine( assets, folder ), "*.txt" ) )
 			if ( !written.Contains( Path.GetFileNameWithoutExtension( old ) ) ) File.Delete( old );
 		// the scene names this conversion, so an editor that has the last one open reads the data again
 		var stamp = System.Convert.ToHexString( contents.GetCurrentHash() );
-		foreach ( var c in components ) c["Stamp"] = stamp;
+		foreach ( var c in components.Concat( switches ) ) c["Stamp"] = stamp;
 		log( $"  GMod's own light: {atlas.Count} faces in a {atlasWidth}x{atlasHeight} lightmap, {vertexCount:n0} vertices of {lit.Count} props ({fromMap} with the light the map stores for them), {cubes.Count} cubemaps, {written.Count( f => f.StartsWith( 't' ) )} textures as they are in the game, {triangles:n0} triangles" );
 	}
 

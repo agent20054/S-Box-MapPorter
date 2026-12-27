@@ -8,14 +8,21 @@ namespace MapPorter;
 /// s&box's light probe volume layout, so moving and static props get the same light they get in GMod.</summary>
 static class AmbientProbes
 {
-	public sealed record Block( Vector3 Mins, Vector3 Maxs, int N, int Offset, int Priority );
+	/// <summary>Switched: the lights that can be turned off here, "style:offset,...": their share is on its own at that offset,
+	/// left out of the block itself.</summary>
+	public sealed record Block( Vector3 Mins, Vector3 Maxs, int N, int Offset, int Priority, string Switched = "" );
 
 	/// <summary>The light of one or more big props, on a grid of its own.</summary>
 	public sealed record PropGrid( Vector3 Mins, Vector3 Maxs, int N, Vector3[] Cube, int Priority );
 
 	/// <summary>A cube of the map with a probe grid in it. Where that grid is too coarse, its eight halves replace it.</summary>
-	sealed class Node( Vector3 mins, float spacing, int level )
+	sealed class Node( Vector3 mins, float spacing, int level, Node? parent )
 	{
+		public readonly Node? Parent = parent;
+		/// <summary>The probes that were worked out themselves, not filled in from others.</summary>
+		public bool[] Own = [];
+		/// <summary>What each switchable light adds to Cube.</summary>
+		public Dictionary<int, Vector3[]> Switched = [];
 		public readonly Vector3 Mins = mins;
 		public readonly float Spacing = spacing;
 		public readonly int Level = level;
@@ -36,7 +43,7 @@ static class AmbientProbes
 	/// z, x fastest. The grid starts coarse everywhere and is halved, worst first, where the light at the spots people stand at
 	/// differs from what the engine would give there, until the budget (in probes) runs out.</summary>
 	public static List<Block>? Write( LeafAmbient leafAmbient, ModelLighting? direct, BspWorld world, Vector3 mins, Vector3 maxs, string path, Action<string> log, int budget = 1_000_000,
-		List<(Vector3 Mins, Vector3 Maxs)>? thresholds = null, List<PropGrid>? props = null )
+		List<(Vector3 Mins, Vector3 Maxs)>? thresholds = null, List<PropGrid>? props = null, IReadOnlyDictionary<int, ModelLighting>? switches = null )
 	{
 		bool Sample( Vector3 p, Vector3[] cube, int at )
 		{
@@ -53,7 +60,7 @@ static class AmbientProbes
 
 		Node? Make( Vector3 at, float spacing, IEnumerable<int> candidates, Node? parent )
 		{
-			var node = new Node( at, spacing, parent is null ? 0 : parent.Level + 1 );
+			var node = new Node( at, spacing, parent is null ? 0 : parent.Level + 1, parent );
 			var size = spacing * N;
 			foreach ( var i in candidates ) if ( Inside( spots[i], at, size ) ) node.Spots.Add( i );
 			// a finer grid only works out the probes around where people go; the rest keep the coarser grid's light
@@ -71,6 +78,7 @@ static class AmbientProbes
 			// each probe traces to the lights around it: spread over the cores
 			Parallel.For( 0, Cells, c => { if ( wanted[c] ) filled[c] = Sample( Probe( c ), node.Cube, c * 6 ); } );
 			node.Open = filled.Count( f => f );
+			node.Own = (bool[])filled.Clone();
 			if ( node.Open > 0 ) Dilate( node.Cube, filled, N, parent is null ? N * 2 : 2 );
 			if ( parent is { Open: > 0 } )
 				for ( var c = 0; c < Cells; c++ )
@@ -124,7 +132,21 @@ static class AmbientProbes
 			return here is null || MathF.Max( step.X, MathF.Max( step.Y, step.Z ) ) < here.Spacing;
 		} ).ToList();
 		var bytes = new List<byte>( (kept.Count * Cells + thresholds.Count * TN * TN * TN) * 24 );
-		foreach ( var n in kept ) if ( n.Open > 0 ) Add( n.Mins, n.Mins + new Vector3( n.Spacing * N ), N, n.Cube, 1 + n.Level );
+		// a switchable light's share, filled in the same way as the whole: parents come before their halves in `kept`
+		foreach ( var n in kept.Where( n => n.Open > 0 ) )
+			foreach ( var (style, lights) in switches ?? new Dictionary<int, ModelLighting>() )
+			{
+				var share = new Vector3[Cells * 6];
+				Vector3 Probe( int c ) => n.Mins + new Vector3( c % N + 0.5f, c / N % N + 0.5f, c / (N * N) + 0.5f ) * n.Spacing;
+				if ( lights.Reaches( n.Mins, n.Mins + new Vector3( n.Spacing * N ) ) ) Parallel.For( 0, Cells, c => { if ( n.Own[c] ) lights.AddDirect( Probe( c ), share, c * 6 ); } );
+				var filled = (bool[])n.Own.Clone();
+				Dilate( share, filled, N, n.Parent is null ? N * 2 : 2 );
+				if ( n.Parent is { Open: > 0 } && n.Parent.Switched.TryGetValue( style, out var above ) )
+					for ( var c = 0; c < Cells; c++ )
+						for ( var f = 0; f < 6 && !filled[c]; f++ ) share[c * 6 + f] = At( above, N, (Probe( c ) - n.Parent.Mins) / (n.Parent.Spacing * N), f );
+				if ( share.Any( v => v != Vector3.Zero ) ) n.Switched[style] = share;
+			}
+		foreach ( var n in kept ) if ( n.Open > 0 ) Add( n.Mins, n.Mins + new Vector3( n.Spacing * N ), N, n.Cube, 1 + n.Level, n.Switched );
 		var coarse = blocks.Count;
 		// room thresholds (doorways, airlocks): a fine volume each, so probes sit on both sides of the opening a few units apart
 		var tcube = new Vector3[TN * TN * TN * 6];
@@ -138,8 +160,18 @@ static class AmbientProbes
 				if ( Sample( tmin + new Vector3( c % TN + 0.5f, c / TN % TN + 0.5f, c / (TN * TN) + 0.5f ) * step, tcube, c * 6 ) ) tfilled[c] = true;
 			} );
 			if ( !tfilled.Any( f => f ) ) continue;
+			var shares = new Dictionary<int, Vector3[]>();
+			foreach ( var (style, lights) in switches ?? new Dictionary<int, ModelLighting>() )
+			{
+				if ( !lights.Reaches( tmin, tmax ) ) continue;
+				var share = new Vector3[tcube.Length];
+				for ( var c = 0; c < tfilled.Length; c++ )
+					if ( tfilled[c] ) lights.AddDirect( tmin + new Vector3( c % TN + 0.5f, c / TN % TN + 0.5f, c / (TN * TN) + 0.5f ) * step, share, c * 6 );
+				Dilate( share, (bool[])tfilled.Clone(), TN, TN * 2 );
+				if ( share.Any( v => v != Vector3.Zero ) ) shares[style] = share;
+			}
 			Dilate( tcube, tfilled, TN, TN * 2 );
-			Add( tmin, tmax, TN, tcube, 9 );
+			Add( tmin, tmax, TN, tcube, 9, shares );
 		}
 		var rooms = blocks.Count - coarse;
 		foreach ( var g in props ?? [] ) Add( g.Mins, g.Maxs, g.N, g.Cube, g.Priority );
@@ -159,14 +191,20 @@ static class AmbientProbes
 		if ( all.Count > 0 ) log( $"    checked at {all.Count:n0} spots people can stand at: {100f * dark / all.Count:0.0}% less than half as bright as in GMod, average difference {255 * after / all.Count:0.0} of 255 ({255 * before / all.Count:0.0} with the coarse grid)" );
 		return blocks;
 
-		void Add( Vector3 bmin, Vector3 bmax, int n, Vector3[] cube, int priority )
+		void Add( Vector3 bmin, Vector3 bmax, int n, Vector3[] cube, int priority, Dictionary<int, Vector3[]>? switched = null )
 		{
-			var offset = bytes.Count;
-			var block = new byte[n * n * n * 24];
-			for ( var c = 0; c < n * n * n; c++ )
-				for ( var f = 0; f < 6; f++ ) EncodeRgbe( cube[c * 6 + f], block, (f * n * n * n + c) * 4 );
-			bytes.AddRange( block );
-			blocks.Add( new Block( bmin, bmax, n, offset, priority ) );
+			int Put( Func<int, Vector3> light )
+			{
+				var offset = bytes.Count;
+				var block = new byte[n * n * n * 24];
+				for ( var c = 0; c < n * n * n; c++ )
+					for ( var f = 0; f < 6; f++ ) EncodeRgbe( light( c * 6 + f ), block, (f * n * n * n + c) * 4 );
+				bytes.AddRange( block );
+				return offset;
+			}
+			var shares = switched ?? [];
+			var at = Put( i => shares.Values.Aggregate( cube[i], ( sum, s ) => Vector3.Max( Vector3.Zero, sum - s[i] ) ) );
+			blocks.Add( new Block( bmin, bmax, n, at, priority, string.Join( ',', shares.Select( s => $"{s.Key}:{Put( i => s.Value[i] )}" ) ) ) );
 		}
 	}
 

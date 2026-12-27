@@ -67,6 +67,9 @@ sealed class ModelLighting
 
 	readonly List<int> Global = [];
 
+	/// <summary>Whether any of the lights comes near a box at all.</summary>
+	public bool Reaches( Vector3 mins, Vector3 maxs ) => suns.Count > 0 || local.Any( l => Vector3.Distance( Vector3.Clamp( l.L.Origin, mins, maxs ), l.L.Origin ) <= l.Radius );
+
 	static (int, int, int) Key( Vector3 p ) => ((int)MathF.Floor( p.X / Cell ), (int)MathF.Floor( p.Y / Cell ), (int)MathF.Floor( p.Z / Cell ));
 
 	// s&box face order +X +Y +Z -X -Y -Z

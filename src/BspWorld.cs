@@ -44,6 +44,7 @@ sealed class BspWorld
 	byte[] vis = [];
 	int numClusters;
 	readonly Dictionary<int, byte[]> pvsCache = [];
+	List<int>?[] faceLeaves = [];
 	int[] leafContents = [];
 	ushort[] leafBrushes = [];
 
@@ -138,6 +139,19 @@ sealed class BspWorld
 		{
 			var o = i * 56;
 			Faces[i] = new( BitConverter.ToUInt16( b, o ), BitConverter.ToInt32( b, o + 4 ), BitConverter.ToInt16( b, o + 8 ), BitConverter.ToInt16( b, o + 10 ), BitConverter.ToInt16( b, o + 12 ), b[o + 2] != 0 );
+		}
+		// the leaves each face is in (dleaf_t's list of faces, lump 16)
+		faceLeaves = new List<int>?[Faces.Length];
+		var leafData = bsp.Lump( 10 ); var leafFaces = bsp.Lump( 16 );
+		for ( var i = 0; i < leafs.Length; i++ )
+		{
+			int first = BitConverter.ToUInt16( leafData, i * leafSize + 20 ), count = BitConverter.ToUInt16( leafData, i * leafSize + 22 );
+			if ( leafCluster[i] < 0 ) continue;
+			for ( var k = first; k < first + count && k * 2 + 2 <= leafFaces.Length; k++ )
+			{
+				var f = BitConverter.ToUInt16( leafFaces, k * 2 );
+				if ( f < Faces.Length ) (faceLeaves[f] ??= []).Add( i );
+			}
 		}
 		b = bsp.Lump( 3 );
 		Vertices = new Vector3[b.Length / 12];
@@ -269,12 +283,12 @@ sealed class BspWorld
 	/// <summary>What Source needs at run time to tell which areas a player can see into: the BSP tree (node planes and
 	/// children), each leaf's area, and the areaportals between areas (key, the two areas, the portal's bounds).
 	/// Areaportals open and close with their doors; an entity is drawn only for players whose area connects to its own.</summary>
-	public string VisText( Bsp bsp )
+	public string VisText( Bsp bsp, IEnumerable<(string Name, IEnumerable<int> Clusters)> drawn )
 	{
 		var sb = new StringBuilder();
 		var inv = System.Globalization.CultureInfo.InvariantCulture;
 		string G( float f ) => f.ToString( "R", inv );
-		sb.Append( "mapporter-vis 1\n" );
+		sb.Append( "mapporter-vis 2\n" );
 		sb.Append( "nodes " ).Append( nodes.Length ).Append( '\n' );
 		foreach ( var (pl, c0, c1) in nodes )
 		{
@@ -307,7 +321,45 @@ sealed class BspWorld
 		}
 		sb.Append( "portals " ).Append( lines.Count ).Append( '\n' );
 		foreach ( var l in lines ) sb.Append( l ).Append( '\n' );
+		// what vvis found: each leaf's cluster, and the clusters that can be seen from each cluster (lump 4 as it is)
+		sb.Append( "clusters " ).Append( numClusters ).Append( '\n' );
+		for ( var i = 0; i < leafCluster.Length; i++ ) sb.Append( (leafContents[i] & CONTENTS_SOLID) != 0 ? -1 : leafCluster[i] ).Append( (i % 64 == 63 || i == leafCluster.Length - 1) ? '\n' : ' ' );
+		sb.Append( numClusters > 0 ? Convert.ToBase64String( vis ) : "" ).Append( '\n' );
+		// the parts of the world the engine draws only when one of their clusters is visible
+		var parts = drawn.Select( d => d.Name + " " + string.Join( ' ', d.Clusters.Where( c => c >= 0 ).Distinct().Order() ) ).ToList();
+		sb.Append( "drawn " ).Append( parts.Count ).Append( '\n' );
+		foreach ( var l in parts ) sb.Append( l ).Append( '\n' );
 		return sb.ToString();
+	}
+
+	/// <summary>The vis clusters a face is in.</summary>
+	public IEnumerable<int> FaceClusters( int face ) => face >= 0 && face < faceLeaves.Length && faceLeaves[face] is { } l ? l.Select( i => leafCluster[i] ) : [];
+
+	/// <summary>The vis area a face is in, or -1.</summary>
+	public int FaceArea( int face ) => face >= 0 && face < faceLeaves.Length && faceLeaves[face] is { Count: > 0 } l ? leafArea[l[0]] : -1;
+
+	public int LeafCluster( int leaf ) => leaf >= 0 && leaf < leafCluster.Length ? leafCluster[leaf] : -1;
+
+	/// <summary>The vis clusters a box touches (the engine puts a displacement in every leaf its box reaches).</summary>
+	public List<int> BoxClusters( Vector3 mins, Vector3 maxs )
+	{
+		var found = new List<int>();
+		void Walk( int n )
+		{
+			while ( n >= 0 )
+			{
+				var (pl, c0, c1) = nodes[n];
+				var p = Planes[pl];
+				var centre = Vector3.Dot( p.Normal, (mins + maxs) / 2 ) - p.Dist;
+				var reach = Vector3.Dot( Vector3.Abs( p.Normal ), (maxs - mins) / 2 );
+				if ( centre - reach >= 0 ) n = c0;
+				else if ( centre + reach < 0 ) n = c1;
+				else { Walk( c0 ); n = c1; }
+			}
+			if ( leafCluster[-1 - n] >= 0 ) found.Add( leafCluster[-1 - n] );
+		}
+		if ( nodes.Length > 0 ) Walk( 0 );
+		return found;
 	}
 
 	/// <summary>The vis area of a point (the 3D skybox is its own area), or -1.</summary>

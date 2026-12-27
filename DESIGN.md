@@ -28,7 +28,7 @@ s&box project's `Assets/scripts/mapporter/`).
 | 2 (done v103) | 2D sky | Six faces stitched into an equirect panorama, face layout picked by a seam-scoring search | Guess; visible seams on square skies | Use Source's fixed face orientation (from the engine / a faithful renderer such as noclip.website), sample bilinearly, or build a cube texture directly. Check HDR-compressed faces ($hdrcompressedtexture). |
 | 3 | Reflections | Nearest env_cubemap's average colour folded into the albedo of shiny materials (per-spot material copies) | Approximation | `EnvmapProbe` per env_cubemap with the map's own cubemap VTF as its Texture, bounds = the region nearest it. |
 | 4 (done v105) | Big-model cut | PvsModel: models > 2048 units cut where the model's origin cluster can't see (7x7x7 grid test) | Guess, and doesn't explain GMod: Source still draws a renderable in every leaf its bounds touch | Find why GMod hides the Kamino dome in the range first (fog? missing wall? areaportal?), then remove PvsModel. |
-| 5 (done v105) | Visibility | MapVisibility.csx: Source's CServerNetworkProperty::IsInPVS area rule. Entity areas = CM_BoxLeafnums over its bounds (128 leaves max, first area + last different one); camera area floods through open areaportals (func_areaportal follows its door; window portals open within FadeDist). Data: `<map>_vis.txt` (nodes, leaf areas, portals). PVS cluster check not done yet. | | |
+| 5 (done v105) | Visibility | MapVisibility.csx: Source's CServerNetworkProperty::IsInPVS area rule. Entity areas = CM_BoxLeafnums over its bounds (128 leaves max, first area + last different one); camera area floods through open areaportals (func_areaportal follows its door; window portals open within FadeDist). Data: `<map>_vis.txt` (nodes, leaf areas, portals). The world itself also follows the PVS (v145). | | |
 | 6 | Fade distances | Not converted (fademindist/fademaxdist on 14 entities, static prop fade) | Missing Source feature | Convert to distance-based render toggling. |
 | 7 | Moving-prop light fallback | NearStatic: 8 nearest static props within 768 units when the map has no leaf ambient | Guess | Keep leaf ambient + worldlights only; if missing, say so in the log. |
 | 8 | Water | Dark glossy translucent stand-in | Placeholder | Real water later. |
@@ -399,3 +399,17 @@ writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does th
 - Every volume of the map used to go through such a loop when a map opened, so maps load faster as well. `ambient.txt` of maps
   converted earlier is still read the old way.
 - Measured in play mode on a large map (38 switches of 8 lights): the call takes at most 16 ms (the first one; 5-13 ms after that), and the worst frame around a switch is 40 ms in the median, the same as without a switch (41 ms, in the editor).
+
+## v145 (2026-12-27): closed rooms don't show from outside
+
+- The world itself (faces, displacements, static props) now follows Source's rule for surfaces: drawn only when one of its leaves is
+  in the PVS of the camera's leaf and in an area that open areaportals connect. Before, only entities followed the areas, and the
+  walls of a sealed room, which are only painted on the inside, floated in the open for anyone who looked from outside.
+- `<map>_vis.txt` (version 2) also has each leaf's cluster, vvis's table (lump 4 as it is) and the clusters of every part: a face's
+  from the leaves' face lists (lump 16), a static prop's from the leaf list vbsp stored with it, a displacement's from its box.
+  Faces are grouped by 1024 unit cell **and area**, so a part never belongs to two rooms. Older files still work the old way.
+- The world is looked at again when the camera changes cluster, or an areaportal opens or closes. A door that starts to
+  open asks for it in the same frame. Outside the map everything is drawn, as in the engine.
+- Measured in play mode in the editor on a large map: indoor views went from about 43 to 130 frames a second, and the worst frame when the
+  camera jumps between far apart rooms is 60 ms.
+- Entities keep the area rule only: they move, and their clusters would have to be found again each time.

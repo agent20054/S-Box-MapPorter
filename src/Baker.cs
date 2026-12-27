@@ -362,7 +362,10 @@ static class Baker
 		// ---- what the game draws of the world: the compiled faces, already cut where brushes overlap
 		var drawGo = GameObject( "World Faces", Vector3.Zero, Quaternion.Identity );
 		const float Chunk = 1024;
-		var chunks = new Dictionary<(bool Sky, int X, int Y, int Z), List<Poly>>();
+		// a piece never mixes vis areas, so that a closed room's walls can stay undrawn from outside (see Map Visibility)
+		var chunks = new Dictionary<(bool Sky, int X, int Y, int Z, int Area), List<Poly>>();
+		// each piece of the world and the vis clusters it is in: the engine only draws what the camera's cluster can see
+		var drawnParts = new List<(string Name, IEnumerable<int> Clusters)>();
 		var wm = world.Models[0];
 		// what the bake has to light: the playable world, never the 3D skybox (16x scaled, it would stretch the probe grid over the whole skybox)
 		var playMin = new Vector3( float.MaxValue ); var playMax = new Vector3( float.MinValue );
@@ -400,7 +403,7 @@ static class Baker
 			var c = poly.Center;
 			var sky = InSky( c + world.Planes[face.Plane].Normal * 2 ) || InSky( c - world.Planes[face.Plane].Normal * 2 );
 			if ( sky && SkyHidden( c, world.Planes[face.Plane].Normal ) ) continue;
-			var key = (sky, (int)MathF.Floor( c.X / Chunk ), (int)MathF.Floor( c.Y / Chunk ), (int)MathF.Floor( c.Z / Chunk ));
+			var key = (sky, (int)MathF.Floor( c.X / Chunk ), (int)MathF.Floor( c.Y / Chunk ), (int)MathF.Floor( c.Z / Chunk ), sky ? 0 : world.FaceArea( fi ));
 			if ( !sky ) Grow( poly.Points );
 			if ( !chunks.TryGetValue( key, out var list ) ) chunks[key] = list = [];
 			list.Add( poly );
@@ -412,12 +415,15 @@ static class Baker
 			if ( mb.IsEmpty ) continue;
 			var center = mb.Center();
 			center = new Vector3( MathF.Round( center.X ), MathF.Round( center.Y ), MathF.Round( center.Z ) );
+			var chunkName = key.Sky ? $"faces_{key.X}_{key.Y}_{key.Z}" : $"faces_{key.X}_{key.Y}_{key.Z}_area{key.Area}";
+			// (a face in no leaf can't be judged: its piece is always drawn)
+			if ( !key.Sky && list.All( p => world.FaceClusters( p.LightFace ).Any() ) ) drawnParts.Add( (chunkName, list.SelectMany( p => world.FaceClusters( p.LightFace ) ).ToList()) );
 			if ( gmod is not null )
 			{
-				if ( GmodFaces( $"faces_{key.X}_{key.Y}_{key.Z}", list, center ) is { } drawn ) AddChild( key.Sky ? sky3d : drawGo, drawn );
+				if ( GmodFaces( chunkName, list, center ) is { } drawn ) AddChild( key.Sky ? sky3d : drawGo, drawn );
 				continue;
 			}
-			var go = GameObject( $"faces_{key.X}_{key.Y}_{key.Z}", center, Quaternion.Identity );
+			var go = GameObject( chunkName, center, Quaternion.Identity );
 			var faceComp = MeshComp( mb.ToJson( center, mats.Get ), "None", "On", true );
 			AddComponent( go, faceComp );
 			// (the 3D skybox's meshes end up in a lightmap of their own, see the end)
@@ -440,6 +446,11 @@ static class Baker
 			if ( go is null ) continue;
 			var at = ParseVec( go["Position"]!.GetValue<string>().Replace( ',', ' ' ) );
 			if ( gmod?.Displacement( di, at ) is >= 0 and var mesh ) AddComponents( go, gmod.World( mesh, at ) );
+			if ( !inSky )
+			{
+				var dispPts = polys.SelectMany( p => p.Points ).ToList();
+				drawnParts.Add( ($"displacement_{di}", world.BoxClusters( dispPts.Aggregate( Vector3.Min ), dispPts.Aggregate( Vector3.Max ) )) );
+			}
 			AddChild( inSky ? sky3d : dispGo, go );
 		}
 		roots.Add( (JsonNode)dispGo );
@@ -1349,6 +1360,11 @@ static class Baker
 			if ( sp.Scale != 1 ) go["Scale"] = $"{F( sp.Scale )},{F( sp.Scale )},{F( sp.Scale )}";
 			var spRot = FromAngles( sp.Angles.X, sp.Angles.Y, sp.Angles.Z );
 			var propInSky = InSky( sp.Origin + new Vector3( 0, 0, 4 ) );
+			if ( !propInSky && sp.Leaves.Any( l => world.LeafCluster( l ) >= 0 ) )
+			{
+				go["Name"] = $"{Path.GetFileNameWithoutExtension( sp.Model ).Replace( ' ', '_' )}_{sp.Index}";
+				drawnParts.Add( (go["Name"]!.GetValue<string>(), sp.Leaves.Select( world.LeafCluster ).ToList()) );
+			}
 			// GMod lights static props with vrad's per-vertex colours (sp_N.vhv in the map), not the world's lightmaps. The
 			// engine can't use them with a normal map: it lights those props like any other model
 			var bumped = leafAmb is not null && models.UsesNormalMap( sp.Model );
@@ -1691,7 +1707,7 @@ static class Baker
 		// entities open and close the portals at run time, with their doors or by distance.
 		{
 			var visRel = $"maps/{bsp.Name}/{bsp.Name}_vis.txt";
-			File.WriteAllText( Path.Combine( assets, visRel ), world.VisText( bsp ) );
+			File.WriteAllText( Path.Combine( assets, visRel ), world.VisText( bsp, drawnParts ) );
 			var portalCount = 0;
 			foreach ( var e in ents )
 			{
@@ -1711,7 +1727,7 @@ static class Baker
 			var visGo = GameObject( "Map Visibility", Vector3.Zero, Quaternion.Identity );
 			AddComponent( visGo, Component( "MpPrtVisibility", ("DataPath", visRel) ) );
 			roots.Add( (JsonNode)visGo );
-			w( $"  visibility: {portalCount} areaportals, entities drawn only where their area connects (Source's rule)" );
+			w( $"  visibility: {portalCount} areaportals, entities drawn only where their area connects, {drawnParts.Count} parts of the world only where the map's visibility reaches (Source's rules)" );
 		}
 		roots.Add( (JsonNode)entGo );
 		// NPC nodes: s&box walks NPCs over a navigation mesh made from the map's collision, so a map meant for NPCs gets one

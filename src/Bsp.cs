@@ -103,7 +103,7 @@ sealed class Bsp
 	}
 
 	public readonly record struct StaticProp( string Model, System.Numerics.Vector3 Origin, System.Numerics.Vector3 Angles, int Solid, int Skin, float Scale, int Index,
-		System.Numerics.Vector3? LightAt );
+		System.Numerics.Vector3? LightAt, int[] Leaves );
 
 	/// <summary>Every static prop placement (sprp game lump, versions 4 to 11+).</summary>
 	public List<StaticProp> StaticPropInstances()
@@ -128,7 +128,7 @@ sealed class Bsp
 				names[j] = Paths.Norm( Encoding.UTF8.GetString( blob, pos, (end < 0 ? pos + 128 : end) - pos ) );
 				pos += 128;
 			}
-			var nLeaves = BitConverter.ToInt32( blob, pos ); pos += 4 + nLeaves * 2;
+			var nLeaves = BitConverter.ToInt32( blob, pos ); var leafAt = pos + 4; pos += 4 + nLeaves * 2;
 			var nProps = BitConverter.ToInt32( blob, pos ); pos += 4;
 			if ( nProps <= 0 ) continue;
 			var size = (blob.Length - pos) / nProps;
@@ -139,9 +139,13 @@ sealed class Bsp
 				var type = BitConverter.ToUInt16( blob, b + 24 );
 				var scale = version >= 11 && size >= 80 ? BitConverter.ToSingle( blob, b + 76 ) : 1f;
 				if ( type >= names.Length ) continue;
+				// the leaves vbsp found the prop in: the engine draws it when one of them is drawn
+				int firstLeaf = BitConverter.ToUInt16( blob, b + 26 ), leafCount = BitConverter.ToUInt16( blob, b + 28 );
+				var leaves = new int[firstLeaf + leafCount <= nLeaves ? leafCount : 0];
+				for ( var k = 0; k < leaves.Length; k++ ) leaves[k] = BitConverter.ToUInt16( blob, leafAt + (firstLeaf + k) * 2 );
 				list.Add( new StaticProp( names[type], V( b ), V( b + 12 ), blob[b + 30], BitConverter.ToInt32( blob, b + 32 ), scale is > 0.01f and < 100 ? scale : 1, j,
 					// STATIC_PROP_USE_LIGHTING_ORIGIN: lit from a point the mapper chose
-					(blob[b + 31] & 2) != 0 && size >= 56 ? V( b + 44 ) : null ) );
+					(blob[b + 31] & 2) != 0 && size >= 56 ? V( b + 44 ) : null, leaves ) );
 			}
 		}
 		return list;

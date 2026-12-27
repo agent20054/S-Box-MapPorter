@@ -26,6 +26,9 @@ public sealed class MpPrtWorld : Component
 	public readonly List<Vector3> Before = new List<Vector3>();
 	readonly Dictionary<PlayerController, Vector3> last = new Dictionary<PlayerController, Vector3>();
 
+	/// <summary>A door has begun to open, or an areaportal was switched: what lies behind has to be drawn in this very frame.</summary>
+	public bool PortalsChanged;
+
 	public static MpPrtWorld Of( Scene scene )
 	{
 		foreach ( MpPrtWorld w in scene.GetAllComponents<MpPrtWorld>() ) return w;
@@ -444,6 +447,7 @@ public class MpPrtMover : MpPrtEntity
 		Wake();
 		if ( Goal == 1 ) return;
 		Goal = 1;
+		World.PortalsChanged = true;
 		closesItself = true;
 		arrived = false;
 		PlaySound( OpenStartSound );
@@ -482,6 +486,7 @@ public class MpPrtMover : MpPrtEntity
 			if ( f == Goal ) return;
 			bool opening = f > Goal;
 			Goal = f;
+			World.PortalsChanged = true;
 			arrived = false;
 			PlaySound( opening ? OpenStartSound : CloseStartSound );
 		}
@@ -737,6 +742,7 @@ public class MpPrtDoorRotating : MpPrtEntity, Component.IPressable
 			}
 		}
 		Goal = goal;
+		World.PortalsChanged = true;
 		Wake();
 		openedAt = Time.Now;
 		closesItself = true;
@@ -2378,6 +2384,7 @@ public class MpPrtAreaPortal : MpPrtEntity
 		if ( i == "open" ) open = true;
 		else if ( i == "close" ) open = false;
 		else if ( i == "toggle" ) open = !open;
+		World.PortalsChanged = true;
 	}
 
 	/// <summary>Whether the portal is open now (windows are decided by MpPrtVisibility, which knows where the portal is).</summary>
@@ -2408,7 +2415,10 @@ public class MpPrtAreaPortal : MpPrtEntity
 /// player only when the player's area connects to one of the entity's two areas through open areaportals. Maps rely on
 /// it: a huge prop such as a sky dome that passes through closed rooms never shows inside them. The entity's areas are
 /// found as the engine finds them (CM_BoxLeafnums over its bounds, at most 128 leaves: the first area, then the last
-/// different one). Everything comes from the map's own BSP tree, leaf areas and areaportals.</summary>
+/// different one). The world itself follows Source's rule for surfaces: a face, displacement or static prop is drawn
+/// only when it is in a leaf that the camera's leaf can potentially see (the PVS vvis computed) and whose area is
+/// connected. Maps rely on that too: the walls of a closed room float in the open for anyone who looks from outside.
+/// Everything comes from the map's own BSP tree, leaf areas, areaportals and visibility.</summary>
 public class MpPrtVisibility : Component
 {
 	[Property] public string DataPath { get; set; } = "";
@@ -2420,6 +2430,7 @@ public class MpPrtVisibility : Component
 	int areaCount;
 	bool loaded;
 	bool failed;
+	MpPrtWorld map;
 	List<GameObject> ents = new List<GameObject>();
 	List<int> entA1 = new List<int>();
 	List<int> entA2 = new List<int>();
@@ -2429,6 +2440,15 @@ public class MpPrtVisibility : Component
 	// this pass: 0 not looked at yet, 1 open, 2 closed
 	int[] pState;
 	float nextLook;
+	// the world's own pieces, the vis clusters each is in, and vvis's table
+	int[] leafCluster; int[] clusterArea; byte[] vis; int clusterCount;
+	Dictionary<string, int[]> drawn = new Dictionary<string, int[]>();
+	List<GameObject> parts = new List<GameObject>();
+	List<int[]> partClusters = new List<int[]>();
+	List<bool> partHidden = new List<bool>();
+	bool[] reach; bool all = true; bool reachChanged;
+	int seenFrom = -2; int seenNext = -2;
+	Vector3 lastEye;
 
 	bool Load()
 	{
@@ -2464,6 +2484,30 @@ public class MpPrtVisibility : Component
 			if ( pB[i] + 1 > areaCount ) areaCount = pB[i] + 1;
 			pMin[i] = new Vector3( F( t[3] ), F( t[4] ), F( t[5] ) );
 			pMax[i] = new Vector3( F( t[6] ), F( t[7] ), F( t[8] ) );
+		}
+		// maps converted before v145 end here
+		if ( li >= lines.Length || !lines[li].StartsWith( "clusters " ) ) return true;
+		clusterCount = int.Parse( lines[li++].Split( ' ' )[1] );
+		leafCluster = new int[m]; clusterArea = new int[clusterCount];
+		k = 0;
+		while ( k < m )
+		{
+			string[] t = lines[li++].Split( ' ', StringSplitOptions.RemoveEmptyEntries );
+			for ( int j = 0; j < t.Length && k < m; j++ )
+			{
+				leafCluster[k] = int.Parse( t[j] );
+				if ( leafCluster[k] >= 0 && leafCluster[k] < clusterCount ) clusterArea[leafCluster[k]] = leafArea[k];
+				k++;
+			}
+		}
+		vis = Convert.FromBase64String( lines[li++].Trim() );
+		int d = int.Parse( lines[li++].Split( ' ' )[1] );
+		for ( int i = 0; i < d; i++ )
+		{
+			string[] t = lines[li++].Split( ' ', StringSplitOptions.RemoveEmptyEntries );
+			int[] list = new int[t.Length - 1];
+			for ( int j = 1; j < t.Length; j++ ) list[j - 1] = int.Parse( t[j] );
+			drawn[t[0]] = list;
 		}
 		return true;
 	}
@@ -2528,7 +2572,18 @@ public class MpPrtVisibility : Component
 			if ( a1 == 0 ) continue;
 			ents.Add( g ); entA1.Add( a1 ); entA2.Add( a2 ); entHidden.Add( false );
 		}
-		Log.Info( "MapPorter: visibility of " + ents.Count + " entities follows " + portals.Count + " areaportals" );
+		if ( clusterCount > 0 )
+			foreach ( GameObject r in root.Parent != null ? root.Parent.Children : Scene.Children )
+			{
+				if ( r.Name != "World Faces" && r.Name != "Displacements" && r.Name != "Static Props" ) continue;
+				foreach ( GameObject g in r.Children )
+				{
+					int[] list;
+					if ( !drawn.TryGetValue( g.Name, out list ) || list.Length == 0 ) continue;
+					parts.Add( g ); partClusters.Add( list ); partHidden.Add( false );
+				}
+			}
+		Log.Info( "MapPorter: visibility of " + ents.Count + " entities follows " + portals.Count + " areaportals, " + parts.Count + " parts of the world follow the map's visibility" );
 	}
 
 	bool PortalOpen( Vector3 eye, int index )
@@ -2545,19 +2600,88 @@ public class MpPrtVisibility : Component
 		return ap.IsOpen();
 	}
 
-	protected override void OnUpdate()
+	int ClusterAt( Vector3 v )
+	{
+		int c = leafCluster[LeafAt( v )];
+		return c < clusterCount ? c : -1;
+	}
+
+	// vvis's row for a cluster (runs of zero bytes are packed), added to what is already seen
+	void AddSeen( int cluster, byte[] seen )
+	{
+		int at = vis[4 + cluster * 8] | vis[5 + cluster * 8] << 8 | vis[6 + cluster * 8] << 16 | vis[7 + cluster * 8] << 24;
+		int o = 0;
+		while ( o < seen.Length && at < vis.Length )
+		{
+			byte v = vis[at++];
+			if ( v == 0 ) { if ( at >= vis.Length ) return; o += vis[at++]; }
+			else { seen[o] |= v; o++; }
+		}
+	}
+
+	void LookAtWorld( Vector3 eye )
+	{
+		// what comes into view in the next frames is drawn from now on, as the camera can still move after this
+		Vector3 ahead = eye + (eye - lastEye).ClampLength( 64 ) * 2;
+		lastEye = eye;
+		int here = ClusterAt( eye ), next = ClusterAt( ahead );
+		if ( here == seenFrom && next == seenNext && !reachChanged ) return;
+		seenFrom = here; seenNext = next; reachChanged = false;
+		// outside the map the engine draws everything
+		bool everything = here < 0;
+		byte[] seen = null;
+		if ( !everything )
+		{
+			seen = new byte[(clusterCount + 7) / 8];
+			AddSeen( here, seen );
+			if ( next >= 0 && next != here ) AddSeen( next, seen );
+		}
+		for ( int i = 0; i < parts.Count; i++ )
+		{
+			bool hide = !everything;
+			if ( hide )
+			{
+				int[] list = partClusters[i];
+				for ( int j = 0; j < list.Length; j++ )
+				{
+					int c = list[j];
+					if ( (seen[c >> 3] >> (c & 7) & 1) == 0 || (!all && !reach[clusterArea[c]]) ) continue;
+					hide = false;
+					break;
+				}
+			}
+			if ( hide == partHidden[i] || !parts[i].IsValid ) continue;
+			partHidden[i] = hide;
+			parts[i].Tags.Set( HiddenTag, hide );
+		}
+	}
+
+	protected override void OnPreRender()
 	{
 		if ( Scene.IsEditor ) return;
 		if ( !loaded ) Setup();
-		if ( failed || Time.Now < nextLook ) return;
-		nextLook = Time.Now + 0.1f;
+		if ( failed ) return;
 		CameraComponent cam = Scene.Camera;
 		if ( cam == null ) return;
 		if ( !cam.RenderExcludeTags.Has( HiddenTag ) ) cam.RenderExcludeTags.Add( HiddenTag );
 		Vector3 eye = cam.WorldPosition;
+		if ( map == null ) map = MpPrtWorld.Of( Scene );
+		if ( Time.Now >= nextLook || map.PortalsChanged || (clusterCount > 0 && ClusterAt( eye ) != seenFrom) )
+		{
+			nextLook = Time.Now + 0.1f;
+			map.PortalsChanged = false;
+			LookAtEntities( eye );
+		}
+		if ( clusterCount > 0 ) LookAtWorld( eye );
+	}
+
+	void LookAtEntities( Vector3 eye )
+	{
 		int start = leafArea[LeafAt( eye )];
-		bool[] reach = new bool[areaCount];
-		bool all = start == 0;
+		bool[] was = reach;
+		bool wasAll = all;
+		reach = new bool[areaCount];
+		all = start == 0;
 		if ( !all )
 		{
 			// flood through open areaportals, as the engine's area flood numbers do
@@ -2576,6 +2700,8 @@ public class MpPrtVisibility : Component
 				}
 			}
 		}
+		if ( was == null || wasAll != all ) reachChanged = true;
+		else for ( int i = 0; i < areaCount; i++ ) if ( was[i] != reach[i] ) { reachChanged = true; break; }
 		for ( int i = 0; i < ents.Count; i++ )
 		{
 			GameObject g = ents[i];

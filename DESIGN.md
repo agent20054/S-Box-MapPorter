@@ -413,3 +413,20 @@ writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does th
 - Measured in play mode in the editor on a large map: indoor views went from about 43 to 130 frames a second, and the worst frame when the
   camera jumps between far apart rooms is 60 ms.
 - Entities keep the area rule only: they move, and their clusters would have to be found again each time.
+
+## v146 (2026-12-27): pods, bubbles, embers, sparks, fade distances
+
+- `prop_vehicle_prisoner_pod` is `MpPrtPod`. GMod's base gamemode chooses the pose (`GM:HandlePlayerDriving`): `drive_pd` in the inner
+  pod, `sit_rollercoaster` in any other. Both are in the .ani file of GMod's player animations, so the decoder now reads external animation blocks.
+  The baker stores where that pose has 19 joints; the script turns each limb of the s&box skeleton to point the same way, once per
+  model, and sets the bones each frame. Limbs keep their own length, and in a standing pose the feet are put at GMod's height.
+- The rider is pinned on their own machine only. Other machines show the pose for any player who stands exactly on the seat, so
+  nothing has to be sent. The Use key lets them out, back where they came from, and then `PlayerOff` fires (maps often teleport from there).
+- `env_bubbles` follows FizzEffect, `env_embers` follows C_Embers. `env_spark` follows FX_ElectricSpark's counts, lives and speeds of
+  the short sparks; the speed of the few long ones is an estimate.
+- `fademaxdist` on prop entities: hidden beyond that distance. Source fades them out before it; here they go at once. Map makers use a
+  distance of 1 to hide a prop (such as the pod's own model) for good.
+- `func_occluder` changes nothing you can see: it saves drawing props behind a wall, and s&box's own occlusion culling does that for everything.
+- `info_node_hint` with a cover hint (100, 101) becomes an empty object tagged `npc_cover`.
+- An unnamed `info_target`, an `ai_goal_*` without an actor and a decal further than 16 units from any surface do nothing in Source
+  either, and are no longer listed as missing.

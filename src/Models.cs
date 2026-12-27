@@ -987,19 +987,84 @@ sealed class BonePose
 		return list;
 	}
 
-	static bool DecodeFrame( byte[] d, int ab, int frame, Bones sk, Vector3[] pos, Quaternion[] rot )
+	/// <summary>The first frame of a sequence as the place of each bone in the model, by the bone's name, also when the
+	/// animation is kept in the model's .ani file (as those of GMod's players are).</summary>
+	public static Dictionary<string, Vector3>? Pose( byte[] d, byte[]? ani, string sequence )
+	{
+		if ( Skeleton( d ) is not { } sk ) return null;
+		int numSeq = BitConverter.ToInt32( d, 188 ), seqIdx = BitConverter.ToInt32( d, 192 );
+		int numAnims = BitConverter.ToInt32( d, 180 ), animIdx = BitConverter.ToInt32( d, 184 ), boneIdx = BitConverter.ToInt32( d, 160 );
+		for ( var q = 0; q < numSeq; q++ )
+		{
+			var so = seqIdx + q * 212;
+			if ( !CStr( d, so + BitConverter.ToInt32( d, so + 4 ) ).Equals( sequence, StringComparison.OrdinalIgnoreCase ) ) continue;
+			var anim = BitConverter.ToInt16( d, so + BitConverter.ToInt32( d, so + 60 ) );
+			if ( anim < 0 || anim >= numAnims ) return null;
+			var pos = (Vector3[])sk.Pos.Clone(); var rot = (Quaternion[])sk.Rot.Clone();
+			if ( !DecodeFrame( d, animIdx + anim * 100, 0, sk, pos, rot, ani ) ) return null;
+			var result = new Dictionary<string, Vector3>( StringComparer.OrdinalIgnoreCase );
+			for ( var b = 0; b < pos.Length; b++ )
+			{
+				if ( sk.Parent[b] is var par and >= 0 )
+				{
+					pos[b] = pos[par] + Vector3.Transform( pos[b], rot[par] );
+					rot[b] = Quaternion.Normalize( rot[par] * rot[b] );
+				}
+				result[CStr( d, boneIdx + b * 216 + BitConverter.ToInt32( d, boneIdx + b * 216 ) )] = pos[b];
+			}
+			return result;
+		}
+		return null;
+	}
+
+	/// <summary>Where a model has an attachment, with its turn, in the model's own space.</summary>
+	public static (Vector3 At, Quaternion Turn)? Attachment( byte[] d, string name )
+	{
+		if ( Skeleton( d ) is not { } sk ) return null;
+		int n = BitConverter.ToInt32( d, 240 ), idx = BitConverter.ToInt32( d, 244 );
+		for ( var i = 0; i < n; i++ )
+		{
+			var a = idx + i * 92;
+			if ( !CStr( d, a + BitConverter.ToInt32( d, a ) ).Equals( name, StringComparison.OrdinalIgnoreCase ) ) continue;
+			float M( int k ) => BitConverter.ToSingle( d, a + 12 + k * 4 );
+			var at = new Vector3( M( 3 ), M( 7 ), M( 11 ) );
+			// (System.Numerics keeps an axis in each row, Source in each column)
+			var turn = Quaternion.CreateFromRotationMatrix( new Matrix4x4( M( 0 ), M( 4 ), M( 8 ), 0, M( 1 ), M( 5 ), M( 9 ), 0, M( 2 ), M( 6 ), M( 10 ), 0, 0, 0, 0, 1 ) );
+			for ( var b = BitConverter.ToInt32( d, a + 8 ); b >= 0; b = sk.Parent[b] )
+			{
+				at = sk.Pos[b] + Vector3.Transform( at, sk.Rot[b] );
+				turn = Quaternion.Normalize( sk.Rot[b] * turn );
+			}
+			return (at, turn);
+		}
+		return null;
+	}
+
+	/// <summary>Decodes a frame. An animation kept outside the .mdl is in one of the blocks of its .ani file.</summary>
+	static bool DecodeFrame( byte[] d, int ab, int frame, Bones sk, Vector3[] pos, Quaternion[] rot, byte[]? ani = null )
 	{
 		var sectionFrames = BitConverter.ToInt32( d, ab + 84 );
-		int p;
+		int p, block;
 		if ( sectionFrames > 0 )
 		{
 			var sec = frame / sectionFrames;
 			frame -= sec * sectionFrames;
 			var so = ab + BitConverter.ToInt32( d, ab + 80 ) + sec * 8;
-			if ( BitConverter.ToInt32( d, so ) != 0 ) return false;
-			p = ab + BitConverter.ToInt32( d, so + 4 );
+			block = BitConverter.ToInt32( d, so );
+			p = BitConverter.ToInt32( d, so + 4 );
 		}
-		else p = ab + BitConverter.ToInt32( d, ab + 56 );
+		else
+		{
+			block = BitConverter.ToInt32( d, ab + 52 );
+			p = BitConverter.ToInt32( d, ab + 56 );
+		}
+		if ( block == 0 ) p += ab;
+		else
+		{
+			if ( ani is null ) return false;
+			p += BitConverter.ToInt32( d, BitConverter.ToInt32( d, 356 ) + block * 8 );
+			d = ani;
+		}
 		var n = sk.Parent.Length;
 		for ( var guard = 0; guard < 512 && p > 0 && p + 4 <= d.Length; guard++ )
 		{

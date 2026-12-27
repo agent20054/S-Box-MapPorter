@@ -175,10 +175,13 @@ Check what `pack` would put in the `.gma`:
 - **NPC path-finding:** maps with NPC nodes get s&box's navigation mesh, with ladders, jumps and drops. s&box makes the mesh
   the first time you open the map in the editor, so give it time to finish. The map doesn't come with NPCs.
 - **Sound:** ambient sounds, door sounds and soundscapes.
-- **Effects:** glows and light beams, ropes and cables that sway in the wind, screen shake, the sun's glow, falling snow, painted skies and particle
-  systems made of sprites.
+- **Effects:** glows and light beams, ropes and cables that sway in the wind, screen shake, the sun's glow, falling snow, sparks, embers, bubbles,
+  painted skies and particle systems made of sprites.
+- **Seats:** prisoner pods hold a player in the pose GMod gives them, until they press Use.
+- **Cover for NPCs:** the map's cover points become empty objects tagged `npc_cover` (and `npc_cover_low` where an NPC has to
+  crouch), facing the way they protect from. s&box's NPCs don't use them by themselves; a gamemode can find them by tag.
 
-Not everything has an equivalent yet. Sparks, fire and embers are left out, and painted skies lose their
+Not everything has an equivalent yet. Fire is left out, and painted skies lose their
 stars and sunset colours. Each conversion ends with a list called "Entities not converted yet". Lua scripts and gamemodes
 aren't converted either. When a map's button runs Lua that only sends inputs to other entities, MapPorter connects the button
 to them directly, but conditions in the script, such as "admins only", are lost.

@@ -264,7 +264,7 @@ public class MpPrtEntity : Component
 		return false;
 	}
 
-	static float ParseFloat( string s )
+	protected static float ParseFloat( string s )
 	{
 		float f = 0;
 		if ( float.TryParse( s.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out f ) ) return f;
@@ -2711,5 +2711,275 @@ public class MpPrtVisibility : Component
 			entHidden[i] = hide;
 			g.Tags.Set( HiddenTag, hide );
 		}
+	}
+}
+
+/// <summary>A prop with a fade distance ("fademaxdist"): not drawn from further away than that. A map maker hides a prop
+/// altogether by giving it a distance of 1.</summary>
+public class MpPrtFadeDistance : Component
+{
+	[Property] public float Distance { get; set; } = 1024;
+
+	const string HiddenTag = "mp_farhidden";
+	bool hidden;
+	float nextLook;
+
+	protected override void OnPreRender()
+	{
+		if ( Scene.IsEditor || Time.Now < nextLook ) return;
+		CameraComponent cam = Scene.Camera;
+		if ( cam == null ) return;
+		if ( !cam.RenderExcludeTags.Has( HiddenTag ) ) cam.RenderExcludeTags.Add( HiddenTag );
+		nextLook = Time.Now + 0.05f;
+		bool hide = cam.WorldPosition.Distance( WorldPosition ) > Distance;
+		if ( hide == hidden ) return;
+		hidden = hide;
+		GameObject.Tags.Set( HiddenTag, hide );
+	}
+}
+
+/// <summary>prop_vehicle_prisoner_pod: holds a player in place, in the pose GMod gives them there, until they press Use.
+/// The pose is GMod's own, as the places of a player's joints; it is put on whatever skeleton the player has here.</summary>
+public class MpPrtPod : MpPrtEntity, Component.IPressable
+{
+	/// <summary>Where the passenger's feet go, from the pod.</summary>
+	[Property] public Vector3 Seat { get; set; }
+	/// <summary>Which way they face, in the world while the pod stands as the map has it.</summary>
+	[Property] public float SeatYaw { get; set; }
+	[Property] public string Pose { get; set; } = "";
+	[Property] public bool Locked { get; set; }
+	[Property] public bool StartDisabled { get; set; }
+	/// <summary>Whether players can touch it, and so get in with the Use key.</summary>
+	[Property] public bool Usable { get; set; }
+	[Property, TextArea] public string PlayerOn { get; set; } = "";
+	[Property, TextArea] public string PlayerOff { get; set; } = "";
+
+	// the passenger, when it is this machine's own player
+	PlayerController rider;
+	Vector3 cameFrom;
+	float since;
+	bool hadInput, hadPressing, hadMotion;
+	float builtYaw;
+	bool built;
+
+	// everyone in the pose: the rider, and others' players who stand exactly on the seat
+	List<PlayerController> posed = new List<PlayerController>();
+	List<SkinnedModelRenderer> bodies = new List<SkinnedModelRenderer>();
+	// the pose on one model's skeleton
+	Model poseModel;
+	List<BoneCollection.Bone> bones = new List<BoneCollection.Bone>();
+	Transform[] places;
+
+	protected override bool Busy() { return true; }
+
+	Transform SeatPlace()
+	{
+		if ( !built ) { built = true; builtYaw = WorldRotation.Yaw(); }
+		return new Transform( WorldTransform.PointToWorld( Seat ), Rotation.FromYaw( SeatYaw + WorldRotation.Yaw() - builtYaw ) );
+	}
+
+	protected override void Tick()
+	{
+		if ( !built )
+		{
+			SeatPlace();
+			if ( StartDisabled ) foreach ( ModelRenderer r in GameObject.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelf ) ) r.Enabled = false;
+		}
+		Vector3 at = SeatPlace().Position;
+		for ( int i = 0; i < World.Players.Count; i++ )
+		{
+			PlayerController p = World.Players[i];
+			bool here = p == rider || (p.IsProxy && p.WorldPosition.Distance( at ) < 2);
+			int have = posed.IndexOf( p );
+			if ( here && have < 0 && p.Renderer != null ) { posed.Add( p ); bodies.Add( p.Renderer ); }
+			else if ( !here && have >= 0 ) Unpose( have );
+		}
+		for ( int i = posed.Count - 1; i >= 0; i-- ) if ( !posed[i].IsValid || !bodies[i].IsValid ) Unpose( i );
+	}
+
+	void Unpose( int i )
+	{
+		SkinnedModelRenderer body = bodies[i];
+		posed.RemoveAt( i );
+		bodies.RemoveAt( i );
+		if ( body.IsValid && body.SceneModel != null ) body.SceneModel.ClearBoneOverrides();
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		if ( i == "entervehicle" || i == "entervehicleimmediate" ) Enter( activator );
+		else if ( i == "exitvehicle" ) Leave();
+		else if ( i == "lock" ) Locked = true;
+		else if ( i == "unlock" ) Locked = false;
+	}
+
+	IPressable.Tooltip? IPressable.GetTooltip( IPressable.Event e )
+	{
+		if ( !Usable || Locked || posed.Count > 0 ) return null;
+		return new IPressable.Tooltip( "Get in", "event_seat", null );
+	}
+
+	bool IPressable.CanPress( IPressable.Event e ) { return Usable && !Locked && posed.Count == 0; }
+
+	bool IPressable.Press( IPressable.Event e )
+	{
+		if ( !Usable || Locked || e.Source == null ) return false;
+		Enter( e.Source.GameObject );
+		return rider != null;
+	}
+
+	void Enter( GameObject who )
+	{
+		if ( who == null || rider != null || posed.Count > 0 ) return;
+		PlayerController p = who.GetComponent<PlayerController>();
+		if ( p == null || p.IsProxy ) return;
+		rider = p;
+		since = Time.Now;
+		cameFrom = p.WorldPosition;
+		hadInput = p.UseInputControls;
+		hadPressing = p.EnablePressing;
+		p.EnablePressing = false;
+		if ( p.Body != null ) { hadMotion = p.Body.MotionEnabled; p.Body.MotionEnabled = false; }
+		Transform seat = SeatPlace();
+		MoveTo( who, seat.Position, true, seat.Rotation.Yaw() );
+		Hold();
+		Wake();
+		Fire( PlayerOn, who );
+	}
+
+	void Hold()
+	{
+		rider.UseInputControls = false;
+		rider.WishVelocity = Vector3.Zero;
+		rider.WorldPosition = SeatPlace().Position;
+	}
+
+	void Leave()
+	{
+		if ( rider == null ) return;
+		GameObject who = rider.IsValid ? rider.GameObject : null;
+		LetGo();
+		if ( who == null ) return;
+		MoveTo( who, cameFrom, false, 0 );
+		Fire( PlayerOff, who );
+	}
+
+	void LetGo()
+	{
+		PlayerController p = rider;
+		rider = null;
+		if ( !p.IsValid ) return;
+		p.UseInputControls = hadInput;
+		p.EnablePressing = hadPressing;
+		if ( p.Body != null ) p.Body.MotionEnabled = hadMotion;
+	}
+
+	protected override void OnUpdate()
+	{
+		if ( Scene.IsEditor || rider == null ) return;
+		// gone, or put somewhere else (they died, or a teleport took them)
+		if ( !rider.IsValid || rider.WorldPosition.Distance( SeatPlace().Position ) > 100 )
+		{
+			GameObject who = rider.IsValid ? rider.GameObject : null;
+			LetGo();
+			Fire( PlayerOff, who );
+			return;
+		}
+		Hold();
+		if ( Time.Now - since > 0.5f && Input.Pressed( rider.UseButton ) ) Leave();
+	}
+
+	protected override void OnDisabled()
+	{
+		if ( rider != null ) LetGo();
+		for ( int i = posed.Count - 1; i >= 0; i-- ) Unpose( i );
+		base.OnDisabled();
+	}
+
+	protected override void OnPreRender()
+	{
+		if ( Pose == "" ) return;
+		for ( int i = 0; i < bodies.Count; i++ )
+		{
+			SkinnedModelRenderer body = bodies[i];
+			if ( !body.IsValid || body.Model == null ) continue;
+			if ( body.Model != poseModel ) MakePose( body.Model );
+			if ( places == null ) continue;
+			// from the seat, whichever way the body itself has turned
+			Transform seat = SeatPlace();
+			Transform own = body.WorldTransform;
+			for ( int b = 0; b < bones.Count; b++ ) body.SetBoneTransform( bones[b], own.ToLocal( seat.ToWorld( places[b] ) ) );
+		}
+	}
+
+	// joints in Pose's order, by the names s&box's human skeletons give them, and the joint each points to
+	static string[] JointNames()
+	{
+		return new string[] { "pelvis", "neck_0", "head",
+			"clavicle_l", "arm_upper_l", "arm_lower_l", "hand_l", "leg_upper_l", "leg_lower_l", "ankle_l", "ball_l",
+			"clavicle_r", "arm_upper_r", "arm_lower_r", "hand_r", "leg_upper_r", "leg_lower_r", "ankle_r", "ball_r" };
+	}
+
+	/// <summary>Turns each limb of the model's own skeleton to point the way GMod's points, so that it keeps its proportions.</summary>
+	void MakePose( Model model )
+	{
+		poseModel = model;
+		places = null;
+		bones.Clear();
+		string[] numbers = Pose.Split( ' ' );
+		string[] names = JointNames();
+		if ( numbers.Length != names.Length * 3 ) return;
+		Vector3[] want = new Vector3[names.Length];
+		for ( int j = 0; j < names.Length; j++ ) want[j] = new Vector3( ParseFloat( numbers[j * 3] ), ParseFloat( numbers[j * 3 + 1] ), ParseFloat( numbers[j * 3 + 2] ) );
+		int[] boneOf = new int[names.Length];
+		for ( int j = 0; j < names.Length; j++ ) boneOf[j] = -1;
+		foreach ( BoneCollection.Bone b in model.Bones.AllBones )
+		{
+			string n = b.Name.ToLower();
+			for ( int j = 0; j < names.Length; j++ ) if ( n == names[j] ) boneOf[j] = bones.Count;
+			bones.Add( b );
+		}
+		// a skeleton that isn't a person's stays as it is
+		for ( int j = 0; j < names.Length; j++ ) if ( boneOf[j] < 0 ) return;
+		Transform[] rest = new Transform[bones.Count];
+		int[] jointOf = new int[bones.Count];
+		for ( int b = 0; b < bones.Count; b++ ) { rest[b] = bones[b].LocalTransform; jointOf[b] = -1; }
+		for ( int j = 0; j < names.Length; j++ ) jointOf[boneOf[j]] = j;
+		Transform[] made = new Transform[bones.Count];
+		for ( int b = 0; b < bones.Count; b++ )
+		{
+			int parent = -1;
+			if ( bones[b].Parent != null ) parent = bones[b].Parent.Index;
+			made[b] = parent >= 0 && parent < b ? made[parent].ToWorld( rest[parent].ToLocal( rest[b] ) ) : rest[b];
+			int j = jointOf[b];
+			if ( j < 0 ) continue;
+			if ( j == 0 )
+			{
+				Rotation from = Trunk( rest[boneOf[0]].Position, rest[boneOf[1]].Position, rest[boneOf[7]].Position, rest[boneOf[15]].Position );
+				Rotation to = Trunk( want[0], want[1], want[7], want[15] );
+				made[b].Position = want[0];
+				made[b].Rotation = to * from.Inverse * made[b].Rotation;
+				continue;
+			}
+			// the last joint of a limb, and the head, follow the one before
+			if ( j == 2 || j == 6 || j == 10 || j == 14 || j == 18 ) continue;
+			Vector3 now = made[b].Rotation * (rest[b].Rotation.Inverse * (rest[boneOf[j + 1]].Position - rest[b].Position));
+			made[b].Rotation = Rotation.FromToRotation( now.Normal, (want[j + 1] - want[j]).Normal ) * made[b].Rotation;
+		}
+		// standing, the feet go on the floor whatever the length of the legs
+		if ( want[0].z - (want[9].z + want[17].z) * 0.5f > 25 )
+		{
+			float lift = (want[9].z + want[17].z - made[boneOf[9]].Position.z - made[boneOf[17]].Position.z) * 0.5f;
+			for ( int b = 0; b < bones.Count; b++ ) made[b].Position = made[b].Position + Vector3.Up * lift;
+		}
+		places = made;
+	}
+
+	// which way a body's trunk is turned, from its hips and neck
+	static Rotation Trunk( Vector3 pelvis, Vector3 neck, Vector3 left, Vector3 right )
+	{
+		Vector3 up = (neck - pelvis).Normal;
+		return Rotation.LookAt( Vector3.Cross( left - right, up ).Normal, up );
 	}
 }

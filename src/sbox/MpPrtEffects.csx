@@ -516,3 +516,159 @@ public class MpPrtRope : Component
 		line.VectorPoints = points;
 	}
 }
+
+/// <summary>env_bubbles (CBubbling, the FizzEffect message): every so often a few bubbles start at the bottom of the volume and
+/// wobble up to its top.</summary>
+public class MpPrtBubbles : MpPrtEntity
+{
+	[Property] public bool StartOn { get; set; } = true;
+	[Property] public Vector3 Mins { get; set; }
+	[Property] public Vector3 Maxs { get; set; }
+	[Property] public int Density { get; set; } = 2;
+	[Property] public float Frequency { get; set; } = 2;
+	/// <summary>How fast they drift sideways, and which way.</summary>
+	[Property] public float Current { get; set; }
+	[Property] public float Yaw { get; set; }
+	/// <summary>The picture's size in pixels, which is its size in units at scale 1.</summary>
+	[Property] public float SpriteSize { get; set; } = 16;
+
+	ParticleEffect effect;
+	bool started;
+	bool on;
+	float next;
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		bool want = on;
+		if ( i == "activate" ) want = true;
+		else if ( i == "deactivate" ) want = false;
+		else if ( i == "toggle" ) want = !on;
+		else if ( i == "setcurrent" ) { Current = ParseFloat( param ); return; }
+		else if ( i == "setdensity" ) { Density = (int)ParseFloat( param ); return; }
+		else if ( i == "setfrequency" ) { Frequency = ParseFloat( param ); return; }
+		else return;
+		started = true;
+		if ( want && !on ) next = Time.Now;
+		on = want;
+	}
+
+	protected override void OnUpdate()
+	{
+		if ( Scene.IsEditor ) return;
+		if ( effect == null ) effect = GameObject.Components.Get<ParticleEffect>( FindMode.EverythingInSelf );
+		if ( effect == null ) return;
+		if ( !started ) { started = true; on = StartOn; next = Time.Now + 2; }
+		if ( on && Time.Now >= next )
+		{
+			next = Time.Now + (Frequency > 19 ? 0.5f : 2.5f - 0.1f * Frequency);
+			for ( int i = 0; i <= Density && !effect.IsFull; i++ ) Bubble();
+		}
+		if ( effect.ParticleCount == 0 ) return;
+		foreach ( Particle p in effect.Particles )
+		{
+			// the wobble: ten units either way at full size, a little less and a little later across it
+			float scale = p.Size.x * 2 / SpriteSize;
+			float t = p.Velocity.z + Time.Now * 5.5f;
+			p.Velocity = new Vector3( MathF.Cos( t ) * 55 * scale + MathF.Cos( Yaw * MathF.PI / 180 ) * Current, MathF.Cos( t + 0.7f ) * 44 * scale + MathF.Sin( Yaw * MathF.PI / 180 ) * Current, p.Velocity.z );
+		}
+	}
+
+	void Bubble()
+	{
+		float up = Game.Random.Float( 80, 140 );
+		Particle p = effect.Emit( new Vector3( Game.Random.Float( Mins.x, Maxs.x ), Game.Random.Float( Mins.y, Maxs.y ), Mins.z ) );
+		if ( p == null ) return;
+		p.Velocity = new Vector3( 0, 0, up );
+		// as old as makes it end at the top (the effect gives each 30 seconds)
+		p.Age = Math.Max( 0, 30 - Math.Max( 0.05f, (Maxs.z - Mins.z) / up - 0.1f ) );
+		// s&box takes half the width
+		float half = SpriteSize / Game.Random.Float( 2, 5 ) * 0.5f;
+		p.Size = new Vector3( half, half, half );
+	}
+}
+
+/// <summary>env_spark: throws electric sparks, now and then by itself while it is on, or when told to.</summary>
+public class MpPrtSpark : MpPrtEntity
+{
+	[Property] public bool StartOn { get; set; }
+	/// <summary>The longest wait between two sparks while it is on.</summary>
+	[Property] public float MaxDelay { get; set; }
+	[Property] public float Magnitude { get; set; } = 1;
+	[Property] public float TrailLength { get; set; } = 1;
+	[Property] public bool Glow { get; set; }
+	/// <summary>The sparks fly the way it faces, not every way.</summary>
+	[Property] public bool Directional { get; set; }
+	[Property] public string SparkSound { get; set; } = "";
+
+	ParticleEffect effect;
+	SpriteRenderer flash;
+	bool started;
+	bool on;
+	float next;
+	float flashEnds;
+
+	protected override bool Busy() { return on || flashEnds > 0; }
+
+	float Delay() { return 0.1f + Game.Random.Float( 0, Math.Max( MaxDelay, 0 ) ); }
+
+	protected override void Tick()
+	{
+		if ( !started ) { started = true; on = StartOn; next = Time.Now + Delay(); }
+		if ( flashEnds > 0 && Time.Now >= flashEnds )
+		{
+			flashEnds = 0;
+			if ( flash != null ) flash.Enabled = false;
+		}
+		if ( !on || Time.Now < next ) return;
+		next = Time.Now + Delay();
+		Spark();
+	}
+
+	public override void HandleInput( string input, string param, GameObject activator )
+	{
+		string i = input.ToLower();
+		started = true;
+		if ( i == "startspark" ) SetOn( true );
+		else if ( i == "stopspark" ) SetOn( false );
+		else if ( i == "togglespark" ) SetOn( !on );
+		else if ( i == "sparkonce" ) { Spark(); Wake(); }
+	}
+
+	void SetOn( bool want )
+	{
+		on = want;
+		next = Time.Now + Delay();
+		if ( on ) Wake();
+	}
+
+	void Spark()
+	{
+		if ( effect == null ) effect = GameObject.Components.Get<ParticleEffect>( FindMode.EverythingInSelfAndDescendants );
+		if ( effect == null ) return;
+		if ( SparkSound != "" ) Sound.Play( SparkSound, WorldPosition );
+		// a few that fly far and fall, and a burst of short ones
+		int few = (int)(Magnitude * Magnitude * Game.Random.Float( 2, 4 ));
+		for ( int i = 0; i < few; i++ ) Bit( Magnitude * Game.Random.Float( 1, 2 ), Magnitude * Game.Random.Float( 64, 128 ), 1.75f );
+		int many = (int)(Magnitude * Game.Random.Float( 16, 32 ));
+		for ( int i = 0; i < many; i++ ) Bit( Magnitude * Game.Random.Float( 0.1f, 0.2f ), Magnitude * Game.Random.Float( 128, 256 ), 1 );
+		if ( flash == null ) flash = GameObject.Components.Get<SpriteRenderer>( FindMode.EverythingInSelfAndDescendants );
+		if ( flash == null ) return;
+		float size = Magnitude * Game.Random.Float( 12, 24 ) * (Glow ? 2 : 1);
+		flash.Size = new Vector2( size, size );
+		flash.Enabled = true;
+		flashEnds = Time.Now + 0.1f;
+	}
+
+	void Bit( float life, float speed, float half )
+	{
+		if ( effect.IsFull ) return;
+		Particle p = effect.Emit( WorldPosition );
+		if ( p == null ) return;
+		Vector3 way = new Vector3( Game.Random.Float( -1, 1 ), Game.Random.Float( -1, 1 ), Game.Random.Float( -1, 1 ) );
+		if ( Directional ) way = WorldRotation.Forward + way * 0.5f;
+		p.Velocity = way.Normal * speed;
+		p.Size = new Vector3( half, half, half );
+		p.DeathTime = p.BornTime + life;
+	}
+}

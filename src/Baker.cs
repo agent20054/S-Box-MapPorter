@@ -73,6 +73,10 @@ static class Baker
 	};
 
 	/// <summary>A one-frame embedded sprite showing an image file.</summary>
+	/// <summary>A particle's value over its life, from a function of how much of it has passed.</summary>
+	static JsonNode OverLife( Func<float, float> at, float top ) => new JsonObject { ["Type"] = "Curve", ["Evaluation"] = "Life", ["CurveA"] = new JsonObject { ["rangey"] = $"0,{F( top )}",
+		["frames"] = new JsonArray( Enumerable.Range( 0, 9 ).Select( i => (JsonNode)new JsonObject { ["x"] = i / 8f, ["y"] = at( i / 8f ) / top, ["in"] = 0, ["out"] = 0, ["mode"] = "Linear" } ).ToArray() ) } };
+
 	static JsonObject SpriteJson( string png ) => new()
 	{
 		["$compiler"] = "embed", ["$source"] = null,
@@ -507,6 +511,7 @@ static class Baker
 		var handled = 0; // entities whose work is done elsewhere, or that s&box has no use for
 		var ropesGo = GameObject( "Ropes", Vector3.Zero, Quaternion.Identity );
 		var effectsGo = GameObject( "Effects", Vector3.Zero, Quaternion.Identity );
+		var coverGo = GameObject( "NPC Cover", Vector3.Zero, Quaternion.Identity );
 		var ropes = new List<(Vector3 Start, Vector3 End, float Slack, int Type, float Width, string Material, float TextureScale, bool Dangling, bool NoWind)>();
 		var ladderWays = new List<(Vector3 Foot, Vector3 Top)>();
 		ParticleSystems? particles = null; var particleCount = 0; var effectNotes = new SortedSet<string>( StringComparer.Ordinal );
@@ -551,7 +556,8 @@ static class Baker
 			if ( cls == "infodecal" && K( "texture" ) is { Length: > 0 } decalTex )
 			{
 				var dgo = Decal( world, scan, mats, decalTex, origin, true );
-				if ( dgo is null ) { skipped["infodecal (no surface found)"] = skipped.GetValueOrDefault( "infodecal (no surface found)" ) + 1; continue; }
+				// too far from any surface: the engine doesn't put it on one either
+				if ( dgo is null ) { handled++; w( $"  a decal ({decalTex}) at {V3( origin )} touches no surface, so Source doesn't show it either" ); continue; }
 				AddChild( InSky( origin ) ? sky3d : decalsGo, dgo );
 				decalCount++;
 				continue;
@@ -856,8 +862,6 @@ static class Baker
 				// StartSize to EndSize and fade in and out again (a sine) by the time they have gone JetLength
 				float SN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
 				JsonNode Between( float a, float b ) => new JsonObject { ["Type"] = "Range", ["Evaluation"] = "Seed", ["Constants"] = $"{F( a )},{F( b )},0,0" };
-				JsonNode OverLife( Func<float, float> at, float top ) => new JsonObject { ["Type"] = "Curve", ["Evaluation"] = "Life", ["CurveA"] = new JsonObject { ["rangey"] = $"0,{F( top )}",
-					["frames"] = new JsonArray( Enumerable.Range( 0, 9 ).Select( i => (JsonNode)new JsonObject { ["x"] = i / 8f, ["y"] = at( i / 8f ) / top, ["in"] = 0, ["out"] = 0, ["mode"] = "Linear" } ).ToArray() ) } };
 				var speed = SN( "Speed", 120 ); var spread = SN( "SpreadSpeed", 15 ); var roll = SN( "rollspeed", 8 ); var rate = SN( "Rate", 26 );
 				float from = SN( "StartSize", 10 ), to = SN( "EndSize", 25 ), life = SN( "JetLength", 80 ) / MathF.Max( speed, 1 ), biggest = MathF.Max( from, MathF.Max( to, 0.01f ) );
 				var tint = ParseVec( K( "rendercolor" ) ?? "255 255 255" ) / 255f;
@@ -878,6 +882,40 @@ static class Baker
 				AddChild( entGo, steam );
 				if ( K( "parentname" ) is { Length: > 0 } steamParent ) parented.Add( (steam, steamParent, origin) );
 				particleCount++;
+				continue;
+			}
+			if ( cls == "env_spark" && mats.SpriteTexture( "effects/spark", true ) is { } spark )
+			{
+				float SN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+				var sparkFlags = (int)SN( "spawnflags", 0 );
+				var sgo = GameObject( name, origin, FromAngles( ang.X, ang.Y, ang.Z ) );
+				AddComponent( sgo, Component( "MpPrtSpark", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", (sparkFlags & 64) != 0), ("MaxDelay", SN( "MaxDelay", 0 )), ("Magnitude", SN( "Magnitude", 1 )),
+					("TrailLength", SN( "TrailLength", 1 )), ("Glow", (sparkFlags & 128) != 0), ("Directional", (sparkFlags & 512) != 0), ("SparkSound", (sparkFlags & 256) != 0 ? "" : sounds.Get( "DoSpark" )) ) );
+				var bits = GameObject( "sparks", Vector3.Zero, Quaternion.Identity );
+				AddComponent( bits, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", 600), ("Lifetime", 1), ("StartVelocity", 0), ("ApplyColor", true), ("ApplyAlpha", true),
+					("Alpha", OverLife( t => 1 - t, 1 )), ("Tint", "1,1,1,1"), ("ApplyShape", false), ("Force", true), ("ForceDirection", "0,0,-600"), ("ForceScale", 1), ("ForceSpace", "World"),
+					("Collision", false) ) ); // Source's only stop at the world's own walls, not at props, and most are gone within a fifth of a second
+				AddComponent( bits, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( spark.Png )), ("Scale", 1), ("Additive", true), ("Lighting", false), ("Shadows", false), ("Opaque", false),
+					("FogStrength", 1), ("VelocityStretch", true), ("StretchTime", 0.0175f * SN( "TrailLength", 1 )) ) );
+				AddChild( sgo, bits );
+				if ( mats.SpriteTexture( "effects/yellowflare", true ) is { } flare )
+				{
+					var flash = GameObject( "flash", Vector3.Zero, Quaternion.Identity );
+					var flashSprite = Component( "Sandbox.SpriteRenderer", ("Sprite", SpriteJson( flare.Png )), ("Size", "16,16"), ("Color", "1,1,1,1"), ("Additive", true), ("Lighting", false), ("Shadows", false), ("Opaque", false) );
+					flashSprite["__enabled"] = false;
+					AddComponent( flash, flashSprite );
+					AddChild( sgo, flash );
+				}
+				if ( K( "parentname" ) is { Length: > 0 } sparkParent ) parented.Add( (sgo, sparkParent, origin) );
+				AddChild( entGo, sgo );
+				particleCount++;
+				continue;
+			}
+			// where combat NPCs take cover: s&box has no such points of its own, so they are left for a gamemode's NPCs to find by tag
+			if ( cls is "info_node_hint" or "info_hint" && K( "hinttype" ) is "100" or "101" && K( "StartHintDisabled" ) != "1" )
+			{
+				AddChild( coverGo, GameObject( K( "hinttype" ) == "100" ? "cover (standing)" : "cover (crouched)", origin, FromAngles( 0, ang.Y, 0 ), K( "hinttype" ) == "100" ? "npc_cover" : "npc_cover,npc_cover_low" ) );
+				handled++;
 				continue;
 			}
 			if ( cls == "func_useableladder" )
@@ -1008,6 +1046,53 @@ static class Baker
 					particleCount++;
 					continue;
 				}
+				if ( cls == "env_bubbles" && mats.SpriteTexture( "sprites/bubble", false ) is { } bubble )
+				{
+					// a column of bubbles (CBubbling)
+					float BN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+					var pm = world.Models[mi]; var pmin = pm.Mins; var pmax = pm.Maxs;
+					if ( IsCentered( world, mi ) ) { pmin += origin; pmax += origin; }
+					var bgo = GameObject( name, (pmin + pmax) / 2, Quaternion.Identity );
+					AddComponent( bgo, Component( "MpPrtBubbles", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", ((int)BN( "spawnflags", 0 ) & 1) == 0), ("Mins", V3( pmin )), ("Maxs", V3( pmax )),
+						("Density", (int)BN( "density", 2 )), ("Frequency", BN( "frequency", 2 )), ("Current", BN( "current", 0 )), ("Yaw", ang.Y), ("SpriteSize", (float)Math.Max( bubble.W, bubble.H )) ) );
+					AddComponent( bgo, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", 500), ("Lifetime", 30), ("StartVelocity", 0), ("ApplyColor", false), ("ApplyAlpha", false),
+						("ApplyShape", false), ("Collision", false) ) );
+					AddComponent( bgo, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( bubble.Png )), ("Scale", 1), ("Additive", false), ("Lighting", false),
+						("Shadows", false), ("Opaque", false), ("FogStrength", 1) ) );
+					if ( K( "parentname" ) is { Length: > 0 } bubbleParent ) parented.Add( (bgo, bubbleParent, origin) );
+					AddChild( effectsGo, bgo );
+					particleCount++;
+					continue;
+				}
+				if ( cls == "env_embers" && mats.SpriteTexture( "particle/fire", true ) is { } ember )
+				{
+					// glowing specks that drift one way out of a box, shrinking and fading as they go (C_Embers)
+					float EN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
+					var pm = world.Models[mi]; var pmin = pm.Mins; var pmax = pm.Maxs;
+					if ( IsCentered( world, mi ) ) { pmin += origin; pmax += origin; }
+					float rate = EN( "density", 50 ), life = EN( "lifetime", 4 ), speed = EN( "speed", 32 );
+					if ( rate <= 0 || life <= 0 ) continue;
+					var way = Vector3.Transform( Vector3.UnitX, FromAngles( ang.X, ang.Y, ang.Z ) ) * speed;
+					JsonNode Drift( float v ) => new JsonObject { ["Type"] = "Range", ["Evaluation"] = "Seed", ["Constants"] = $"{F( v - speed / 8 )},{F( v + speed / 8 )},0,0" };
+					var tint = ParseVec( K( "rendercolor" ) ?? "255 255 255" ) / 255f;
+					var ego = GameObject( name, (pmin + pmax) / 2, Quaternion.Identity );
+					AddComponent( ego, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", (int)Math.Clamp( rate * life * 1.1f, 10, 20000 )), ("Lifetime", life),
+						("InitialVelocity", new JsonObject { ["X"] = Drift( way.X ), ["Y"] = Drift( way.Y ), ["Z"] = Drift( way.Z ) }), ("StartVelocity", 0),
+						// each between three quarters and all of the colour
+						("ApplyColor", true), ("ApplyAlpha", true), ("Alpha", OverLife( t => 1 - t, 1 )), ("Tint", $"{F( tint.X )},{F( tint.Y )},{F( tint.Z )},1"),
+						("Brightness", new JsonObject { ["Type"] = "Range", ["Evaluation"] = "Seed", ["Constants"] = "0.75,1,0,0" }),
+						("ApplyShape", true), ("InitialScale", 1), ("Scale", OverLife( t => 1 - t, 1 )), ("Collision", false) ) );
+					AddComponent( ego, Component( "Sandbox.ParticleBoxEmitter", ("Loop", true), ("Duration", 10), ("Burst", 0), ("Rate", rate), ("Size", V3( pmax - pmin )) ) );
+					AddComponent( ego, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( ember.Png )), ("Scale", 1), ("Additive", true), ("Lighting", false),
+						("Shadows", false), ("Opaque", false), ("FogStrength", 1) ) );
+					// with a name it waits to be used, unless spawnflag 1 has it start on
+					var emberName = K( "targetname" ) ?? "";
+					if ( emberName != "" ) AddComponent( ego, Component( "MpPrtRenderToggle", ("TargetName", emberName), ("StartOn", ((int)EN( "spawnflags", 0 ) & 1) != 0) ) );
+					if ( K( "parentname" ) is { Length: > 0 } emberParent ) parented.Add( (ego, emberParent, origin) );
+					AddChild( effectsGo, ego );
+					particleCount++;
+					continue;
+				}
 				if ( cls is "trigger_multiple" or "trigger_once" or "trigger_teleport" or "trigger_hurt" )
 				{
 					// a touch volume that fires outputs, e.g. "door,Open" when someone walks up to a door
@@ -1039,7 +1124,8 @@ static class Baker
 					|| cls.StartsWith( "env_" )
 					|| K( "rendermode" ) == "10";
 				if ( cls is "func_areaportal" or "func_areaportalwindow" ) thresholdBoxes.Add( (world.Models[mi].Mins, world.Models[mi].Maxs, cls) );
-				if ( cls is "func_areaportal" or "func_areaportalwindow" ) { handled++; continue; }
+				// an occluder only saves drawing what is behind a wall, which s&box works out by itself for everything
+				if ( cls is "func_areaportal" or "func_areaportalwindow" or "func_occluder" ) { handled++; continue; }
 				if ( invisible ) { skipped[cls] = skipped.GetValueOrDefault( cls ) + 1; continue; }
 				var go = GameObject( name, origin, Quaternion.Identity, cls ); // brush entity "angles" are a move direction, not a rotation
 				// entities players walk through: func_illusionary, and func_brush set to never be solid
@@ -1176,7 +1262,15 @@ static class Baker
 				else AddComponent( go, Component( "Sandbox.ModelRenderer", ("Model", drawVmdl), ("RenderType", "On"), ("Tint", RenderColor( K ) ?? "1,1,1,1"), ("MaterialGroup", EnvGroup( drawVmdl, IllumAt( mdlName, origin, FromAngles( ang.X, ang.Y, ang.Z ), scale ) )) ) );
 				if ( solid ) AddComponent( go, Component( "Sandbox.ModelCollider", ("Model", vmdl), ("Static", !physics && cls != "prop_door_rotating" && !Rides( K( "parentname" ) )), ("IsTrigger", false) ) );
 				if ( physics ) AddComponent( go, Component( "Sandbox.Rigidbody", ("Gravity", true), ("MotionEnabled", true), ("StartAsleep", true) ) );
-				if ( cls != "prop_door_rotating" && K( "targetname" ) is { Length: > 0 } propTn )
+				// GMod hides a prop beyond the distance its map maker gave it
+				if ( float.TryParse( K( "fademaxdist" ), Inv, out var fadeMax ) && fadeMax > 0 )
+					AddComponent( go, Component( "MpPrtFadeDistance", ("Distance", fadeMax) ) );
+				if ( cls == "prop_vehicle_prisoner_pod" )
+				{
+					AddComponent( go, Pod( scan, mdlName, FromAngles( ang.X, ang.Y, ang.Z ), K, e ) );
+					behaviours++;
+				}
+				else if ( cls != "prop_door_rotating" && K( "targetname" ) is { Length: > 0 } propTn )
 					AddComponent( go, Component( "MpPrtBrush", ("TargetName", propTn), ("StartDisabled", K( "StartDisabled" ) == "1") ) );
 				if ( cls == "prop_door_rotating" )
 				{
@@ -1211,7 +1305,9 @@ static class Baker
 			// lua_run: covered when every output that ran it became direct inputs
 			if ( cls == "lua_run" && luaInputs > 0 && !ents.Any( x => x.Any( kv => kv.Key.StartsWith( "On", StringComparison.OrdinalIgnoreCase )
 				&& kv.Value.Any( v => v.Split( '\u001b', ',' )[0].Trim().Equals( K( "targetname" ), StringComparison.OrdinalIgnoreCase ) ) ) ) ) { handled++; continue; }
-			if ( cls is "func_areaportal" or "func_areaportalwindow" or "sky_camera" or "shadow_control" or "water_lod_control" or "env_tonemap_controller" or "info_ladder_dismount" or "info_node" or "info_node_hint" or "info_node_air"
+			// a marker nothing can refer to, or orders for no NPC: they do nothing in Source either
+			if ( (cls == "info_target" && K( "targetname" ) is not { Length: > 0 }) || (cls.StartsWith( "ai_goal_" ) && K( "actor" ) is not { Length: > 0 }) ) { handled++; continue; }
+			if ( cls is "func_areaportal" or "func_areaportalwindow" or "func_occluder" or "sky_camera" or "shadow_control" or "water_lod_control" or "env_tonemap_controller" or "info_ladder_dismount" or "info_node" or "info_node_hint" or "info_node_air"
 				or "info_node_air_hint" or "info_node_climb" or "info_node_link" or "info_node_link_controller" or "info_hint" ) { handled++; continue; }
 			skipped[cls] = skipped.GetValueOrDefault( cls ) + 1;
 		}
@@ -1751,7 +1847,7 @@ static class Baker
 			File.WriteAllBytes( navPath, [] );
 			w( $"  NPC path-finding: on ({npcNodes} NPC nodes in the map, {ladderWays.Count} ladders); s&box makes its navigation mesh when you open the map" );
 		}
-		foreach ( var extra in new[] { ropesGo, effectsGo } ) if ( ((JsonArray)extra["Children"]!).Count > 0 ) roots.Add( (JsonNode)extra );
+		foreach ( var extra in new[] { ropesGo, effectsGo, coverGo } ) if ( ((JsonArray)extra["Children"]!).Count > 0 ) roots.Add( (JsonNode)extra );
 		if ( lightmapMeshes is { Count: > 0 } )
 		{
 			// tells MapPorter where s&box put each mesh in the lightmap, once the map is opened in the editor
@@ -2369,6 +2465,28 @@ static class Baker
 			catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException ) { w( $"  couldn't delete the old script {f}: {e.Message}" ); }
 		}
 		w( "  removed MapPorter's old scripts, which no scene uses any more" );
+	}
+
+	// the joints of a GMod player that shape a pose, in the order MpPrtPod reads them
+	static readonly string[] poseJoints = [ "Pelvis", "Neck1", "Head1",
+		"L_Clavicle", "L_UpperArm", "L_Forearm", "L_Hand", "L_Thigh", "L_Calf", "L_Foot", "L_Toe0",
+		"R_Clavicle", "R_UpperArm", "R_Forearm", "R_Hand", "R_Thigh", "R_Calf", "R_Foot", "R_Toe0" ];
+
+	/// <summary>A prisoner pod's seat: where its passenger goes, and the pose GMod gives them there (GM:HandlePlayerDriving:
+	/// standing in the inner pod, sitting in any other), taken from GMod's own player animations.</summary>
+	static JsonObject Pod( ScanResult scan, string model, Quaternion turn, Func<string, string?> K, Dictionary<string, List<string>> e )
+	{
+		var seat = Vector3.Zero; var facing = turn;
+		if ( scan.Read( Paths.Norm( model ) ) is { } mdl && BonePose.Attachment( mdl, "vehicle_feet_passenger0" ) is { } feet ) { seat = feet.At; facing = turn * feet.Turn; }
+		var ahead = Vector3.Transform( Vector3.UnitX, facing );
+		var standing = Paths.Norm( model ).Equals( "models/vehicles/prisoner_pod_inner.mdl", StringComparison.OrdinalIgnoreCase );
+		var pose = "";
+		if ( scan.Read( "models/m_anm.mdl" ) is { } players && BonePose.Pose( players, scan.Read( "models/m_anm.ani" ), standing ? "drive_pd" : "sit_rollercoaster" ) is { } joints
+			&& poseJoints.All( j => joints.ContainsKey( "ValveBiped.Bip01_" + j ) ) )
+			pose = string.Join( ' ', poseJoints.Select( j => joints["ValveBiped.Bip01_" + j] ).Select( v => $"{F( v.X )} {F( v.Y )} {F( v.Z )}" ) );
+		return Component( "MpPrtPod", ("TargetName", K( "targetname" ) ?? ""), ("Seat", V3( seat )), ("SeatYaw", MathF.Atan2( ahead.Y, ahead.X ) * 180 / MathF.PI), ("Pose", pose),
+			("Locked", K( "vehiclelocked" ) == "1"), ("StartDisabled", K( "StartDisabled" ) == "1"), ("Usable", K( "solid" ) != "0"),
+			("PlayerOn", Outputs( e, "PlayerOn" )), ("PlayerOff", Outputs( e, "PlayerOff" )) );
 	}
 
 	/// <summary>An infodecal: the decal texture laid flat on the closest world face, aligned to that face's texture axes like Source does.</summary>

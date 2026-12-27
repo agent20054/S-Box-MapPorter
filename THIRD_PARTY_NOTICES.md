@@ -34,7 +34,8 @@ Source 1 SDK licence: https://github.com/ValveSoftware/source-sdk-2013/blob/mast
 
 Whatever in MapPorter counts as part of the SDK, or a modification of it, stays under that licence and not under
 MapPorter's MIT licence. It may only be distributed free of charge. This mostly concerns the lighting code in
-`src/ModelLighting.cs`, `src/Ambient.cs` and `src/Lightmaps.cs`, and the material rules in `src/Materials.cs`.
+`src/ModelLighting.cs`, `src/Ambient.cs`, `src/Lightmaps.cs`, `src/GmodDraw.cs` and `src/sbox/mapporter_gmod.shader`, the
+material rules in `src/Materials.cs`, and the effects in `src/sbox/MpPrtEffects.csx`.
 
 ## Packages
 - LZMA-SDK (NuGet), a package of Igor Pavlov's LZMA SDK

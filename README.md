@@ -8,7 +8,7 @@ MapPorter is an unofficial community tool. It isn't made or endorsed by Facepunc
 
 - [Download](#download)
 - [What you need](#what-you-need)
-- [Why you convert twice](#why-you-convert-twice)
+- [The lighting comes from GMod](#the-lighting-comes-from-gmod)
 - [Command line](#command-line)
 - [Commands](#commands)
 - [Options](#options)
@@ -135,7 +135,7 @@ own gamemode can read to fill a spawn menu. More than 60 props are split into on
 
 The examples use a made-up map and folders. Replace them with your own.
 
-Convert a map. Run the same line again after you have opened the scene once:
+Convert a map:
 
     MapPorter.exe bake "C:\Maps\gm_example\maps\gm_example.bsp" --project "C:\Users\You\Documents\s&box projects\my_project"
 

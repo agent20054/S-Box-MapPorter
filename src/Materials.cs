@@ -15,6 +15,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 	public readonly List<string> Problems = [];
 	public int TexturesWritten, MaterialsWritten;
 	/// <summary>The map's average env_cubemap colour (linear): what a shiny Source surface reflects on average.</summary>
+	/// <summary>The world is drawn with GMod's own light and cubemaps (GmodDraw): the copies of its materials that vbsp made for
+	/// each cubemap (maps/...) are only what a bullet or a footstep finds here, and need no reflections of their own.</summary>
+	public bool WorldInGmodLight { get; set; }
 	public System.Numerics.Vector3 EnvAverage { get; set; } = new( 0.25f );
 	// while converting a variant for one spot of the map: the env_cubemap there, and the suffix of the variant's name
 	System.Numerics.Vector3? envHere;
@@ -185,6 +188,9 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		if ( !File.Exists( path ) || File.ReadAllText( path ) != text ) { File.WriteAllText( path, text ); MaterialsWritten++; }
 		return target;
 	}
+
+	/// <summary>A GMod material as its .vmt has it: its shader and its settings.</summary>
+	public (string Shader, Dictionary<string, string> Kv)? Source( string material ) => LoadVmt( Paths.Norm( material ) );
 
 	(string Shader, Dictionary<string, string> Kv)? LoadVmt( string material, int depth = 0 )
 	{
@@ -404,7 +410,7 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 			// Source adds the env_cubemap reflection on top of the lit surface, unlit: base x lightmap + cubemap x $envmaptint
 			// x mask. That is s&box's self-illumination with no albedo factor: the reflection (at the nearest cubemap's average
 			// colour) becomes the self-illum texture. A material that already self-illuminates gets it folded into its colour.
-			var envRefl = !alphaTest && !translucent && kv.ContainsKey( "$envmap" ) ? EnvTexture( shader, kv, !selfIllum ) : null;
+			var envRefl = !alphaTest && !translucent && !(WorldInGmodLight && material.StartsWith( "maps/" )) && kv.ContainsKey( "$envmap" ) ? EnvTexture( shader, kv, !selfIllum ) : null;
 			Line( sb, "TextureColor", (selfIllum ? envRefl : null) ?? Tex( "$basetexture", "" ) ?? "materials/default/default_color.tga" );
 			// $detailblendmode 5 adds the detail texture on top of the lit surface, unlit (TextureCombinePostLighting)
 			if ( glowDetail && !selfIllum && GlowDetail( kv, envRefl ) is { } glow )
@@ -602,16 +608,19 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		bool Flag( string k ) => kv.TryGetValue( k, out var v ) && v.Trim() is "1" or "true";
 	}
 
+	/// <summary>The texture of a glow (MpPrtGlow) as Source adds it to the picture: its colour times its alpha.</summary>
+	public (string Png, int W, int H)? GlowTexture( string? model ) => SpriteTexture( model, true, true );
+
 	readonly Dictionary<string, (string Png, int W, int H)?> sprites = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>A sprite's (env_sprite, beams) texture as a PNG s&box loads directly, with the frame size in pixels.
 	/// Additive sprites keep full alpha: like Source, their black is what makes them see-through.</summary>
-	public (string Png, int W, int H)? SpriteTexture( string? model, bool additive )
+	public (string Png, int W, int H)? SpriteTexture( string? model, bool additive, bool glow = false )
 	{
 		if ( string.IsNullOrWhiteSpace( model ) ) return null;
 		var mat = Regex.Replace( Paths.Norm( model ), @"^materials/", "" );
 		mat = Regex.Replace( mat, @"\.(vmt|spr)$", "", RegexOptions.IgnoreCase );
-		var key = mat + (additive ? "|a" : "");
+		var key = mat + (glow ? "|g" : additive ? "|a" : "");
 		if ( sprites.TryGetValue( key, out var have ) ) return have;
 		(string, int, int)? result = null;
 		var vmt = LoadVmt( mat );
@@ -628,9 +637,14 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 				if ( additive || !img.HasAlpha )
 				{
 					rgba = (byte[])rgba.Clone();
-					for ( var i = 3; i < rgba.Length; i += 4 ) rgba[i] = 255;
+					for ( var i = 3; i < rgba.Length; i += 4 )
+					{
+						if ( glow && img.HasAlpha )
+							for ( var c = i - 3; c < i; c++ ) rgba[c] = (byte)((rgba[c] * rgba[i] + 127) / 255);
+						rgba[i] = 255;
+					}
 				}
-				var outRel = $"{vtf[..^4]}_sprite{(additive ? "_add" : "")}.png";
+				var outRel = $"{vtf[..^4]}_sprite{(glow ? "_glow" : additive ? "_add" : "")}.png";
 				var outPath = Path.Combine( assetsRoot, outRel );
 				Directory.CreateDirectory( Path.GetDirectoryName( outPath )! );
 				LightmapWriter.WritePngRgba( outPath, img.Width, img.Height, rgba );

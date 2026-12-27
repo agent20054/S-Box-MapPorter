@@ -103,6 +103,37 @@ sealed class GmodLighting
 		return new Vector3( One( light.X ), One( light.Y ), One( light.Z ) );
 	}
 
+	/// <summary>vrad numbers the lights the map switches from here; the ones before are fixed flicker patterns.</summary>
+	public const int FirstSwitchable = 32;
+
+	/// <summary>The switchable lights that reach a face.</summary>
+	public int[] SwitchableStyles( int face ) => styles[face].TakeWhile( s => s != 255 ).Where( s => s >= FirstSwitchable ).Select( s => (int)s ).Order().ToArray();
+
+	/// <summary>How many luxels a face's lightmap has across and down.</summary>
+	public (int W, int H) LuxelCount( int face ) => (faces[face].W + 1, faces[face].H + 1);
+
+	/// <summary>One luxel of a face, as the compiler stored it: linear light, the styles in `on` added up. For a bump-mapped
+	/// face this is the flat one of its four lightmaps, which is the one GMod draws (checked against screenshots of it).</summary>
+	public Vector3 LuxelAt( int face, int x, int y, IReadOnlySet<int> on )
+	{
+		var f = faces[face];
+		var stride = f.W + 1;
+		var block = stride * (f.H + 1) * 4 * (bumped[texInfoOf[face]] ? 4 : 1);
+		var sum = Vector3.Zero;
+		for ( var k = 0; k < 4 && styles[face][k] != 255; k++ )
+			if ( on.Contains( styles[face][k] ) ) sum += Luxel( f.Ofs + k * block + (y * stride + x) * 4 );
+		return sum;
+	}
+
+	/// <summary>Where a point of a face lies in its lightmap, in luxels.</summary>
+	public Vector2 LuxelPosition( int face, Vector3 pos )
+	{
+		var ti = texInfoOf[face];
+		var f = faces[face];
+		return new( Vector3.Dot( new Vector3( lmS[ti].X, lmS[ti].Y, lmS[ti].Z ), pos ) + lmS[ti].W - f.MinS,
+			Vector3.Dot( new Vector3( lmT[ti].X, lmT[ti].Y, lmT[ti].Z ), pos ) + lmT[ti].W - f.MinT );
+	}
+
 	Vector3 Luxel( int o )
 	{
 		if ( o < 0 || o + 4 > data.Length ) return Vector3.Zero;

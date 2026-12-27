@@ -11,10 +11,8 @@ s&box project's `Assets/scripts/mapporter/`).
 1. Content: GMod install + `--content` folders + `--workshop` addons (GMA read in place, cached).
 2. World: compiled BSP faces (already split where brushes overlap) drawn; brushes kept as invisible collision.
    Displacements, info_overlay, infodecal (R_DecalComputeBasis).
-3. Lighting: GMod's own lightmaps are written into the s&box scene lightmap. s&box unwraps meshes itself, so the
-   first open in the editor saves the layout (MapLightmapProbe), and the next bake fills it. Static props use vrad's
-   per-vertex lighting (sp_N.vhv). Moving props/players use vrad's leaf ambient cubes plus the map's compiled lights
-   (worldlights lump), as the engine does, through LightProbeVolumes (MapAmbientProbes.csx).
+3. Lighting: see v142 at the end. World faces, props and brush entities are drawn by `mapporter_gmod.shader` with GMod's own data
+   (`GmodDraw`). Players, weapons and other s&box things take their light from LightProbeVolumes (MpPrtAmbientProbes.csx).
 4. Entities: converted to components in MapEntities.csx (doors, buttons, triggers, logic_*, math_counter, trains,
    path_track, fog controllers, env_fade, ambient_generic, soundscapes, sprites, beams, ladders, switchable lights...).
 5. Materials: VMT to vmat (standard.vfx), VTF to TGA. Models: MDL/VVD/VTX to OBJ + vmdl, animations per bone.
@@ -355,3 +353,49 @@ The map maker's own GMod screenshots were compared with s&box ones from the same
 - An open s&box editor reads a new texture the moment it's written, so writing the same rope texture a second time could fail and stop the
   map (gm_vyten). PNGs that are already right aren't written again, and a busy file is tried again for 5 seconds. A map that fails now
   also makes the command return 1.
+
+## v142 (2026-12-27): lighting started over, drawn as Source draws it
+
+This replaces the way surfaces and props were lit in every version before it. Nothing is baked or approximated in s&box: `GmodDraw`
+writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does the arithmetic of Valve's shaders, in their order.
+
+- **World:** texture x lightmap (block 0 of a bumped face), detail, $selfillum. **Reflections:** cubemap x mask x tint, then contrast,
+  saturation and fresnel. A world face uses the cubemap its material names. A model uses one, the nearest to its lighting origin.
+- **Props:** static props use the light vrad stored for each vertex (.vhv), unless a material has a normal map. Other models use the leaf's
+  ambient cube and the 4 strongest lights. Textures are the VTFs with their own mips.
+- **Glows** (`MpPrtGlow`): sprites, spotlight cones, lasers and lamp halos are added in gamma space at `Stage.EarlyUI`, before the colour
+  correction. A camera leaves that stage out unless `AddCommandList` gave it a list, and depth has to be fetched with
+  `GrabDepthTexture`. A cone ends at SpotlightLength, and both its texture and its fade run over that length.
+- **Mirrors** (`MpPrtMirror`): func_reflective_glass shows a second camera's picture. The shader drops what is behind the glass, because
+  scripts can't use `Matrix` or `Plane`.
+- **Fog:** the volume that makes water murky is a `Fog` too. Only one with an `MpPrtFog` beside it is the map's.
+- **Checked in play mode** on a large roleplay map against GMod screenshots from the same places. Difference per colour channel (0-255), median:
+  1 to 3 in four places, indoors and outdoors.
+- **Limits:** mirrors leave out glows. After play mode
+  s&box's editor view stops drawing glows and colour correction until the tab is opened again (`Scene.Camera` is null in a scene
+  without a camera of its own); the game isn't affected.
+
+## v143 (2026-12-27): switches for lights that start on
+
+- vrad keeps each named light's light apart (light styles 32 and up). v142 added the ones that start on to the lightmap and left
+  their switches without anything to switch.
+- Faces, and props, that share switchable lights now lie together in one rectangle of the lightmap (or whole rows of the vertex
+  light). For each rectangle there is a file for every on/off combination, `switch_<number>_<state>.txt` (state: a bit per light,
+  in the order `index.txt` lists the styles), added up as the engine does. A script can only
+  replace the top left corner of a texture (`Texture.Update( Bitmap )`; the overloads that take bytes are closed to scripts), so all
+  the rectangles are in one block there, kept as a .tga file in memory (`switch_l`, `switch_v`) that a switch copies them into.
+  A prop follows at most five switchable lights; fainter ones stay on for it.
+- Ambient probes (players, moving things): the volumes a switchable light reaches are stored once for every on/off combination.
+- `MpPrtLight` has the style, and gives the light back when the game stops, because the editor draws from the same data.
+- **Video memory:** measured in the editor's `devtools vram`. Maps with the lighting from before v142 load three empty 4096
+  textures and three 2048 ones each (320 MiB per map); v142 and later don't use them.
+
+## v144 (2026-12-27): switching a light takes no time
+
+- v143 worked out the probes again in the script when a light was switched. A script needs tens of milliseconds for one volume,
+  and one switchable light can reach over 50: the game stood still for 1.5 seconds. Never loop over pixels, vertices or probes in a script.
+- `ambient_half.txt` has the probes as the graphics card takes them (16-bit floats), for every combination. The textures are all
+  made while the map loads, and a switch picks another one. The lightmap's files are read while the map loads too.
+- Every volume of the map used to go through such a loop when a map opened, so maps load faster as well. `ambient.txt` of maps
+  converted earlier is still read the old way.
+- Measured in play mode on a large map (38 switches of 8 lights): the call takes at most 16 ms (the first one; 5-13 ms after that), and the worst frame around a switch is 40 ms in the median, the same as without a switch (41 ms, in the editor).

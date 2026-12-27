@@ -369,8 +369,8 @@ writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does th
 - **Mirrors** (`MpPrtMirror`): func_reflective_glass shows a second camera's picture. The shader drops what is behind the glass, because
   scripts can't use `Matrix` or `Plane`.
 - **Fog:** the volume that makes water murky is a `Fog` too. Only one with an `MpPrtFog` beside it is the map's.
-- **Checked in play mode** on rp_republic_base against GMod screenshots from the same places. Difference per colour channel (0-255), median:
-  hall 1, courtyard 2, reactor 3, brig 3.
+- **Checked in play mode** on a large roleplay map against GMod screenshots from the same places. Difference per colour channel (0-255), median:
+  1 to 3 in four places, indoors and outdoors.
 - **Limits:** mirrors leave out glows. After play mode
   s&box's editor view stops drawing glows and colour correction until the tab is opened again (`Scene.Camera` is null in a scene
   without a camera of its own); the game isn't affected.
@@ -393,9 +393,9 @@ writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does th
 ## v144 (2026-12-27): switching a light takes no time
 
 - v143 worked out the probes again in the script when a light was switched. A script needs tens of milliseconds for one volume,
-  and the sim room has 51: the game stood still for 1.5 seconds. Never loop over pixels, vertices or probes in a script.
+  and one switchable light can reach over 50: the game stood still for 1.5 seconds. Never loop over pixels, vertices or probes in a script.
 - `ambient_half.txt` has the probes as the graphics card takes them (16-bit floats), for every combination. The textures are all
   made while the map loads, and a switch picks another one. The lightmap's files are read while the map loads too.
 - Every volume of the map used to go through such a loop when a map opened, so maps load faster as well. `ambient.txt` of maps
   converted earlier is still read the old way.
-- Measured in play mode on `rp_republic_base` (38 switches of the sim room, jail and laser lights): the call takes at most 16 ms (the first one; 5-13 ms after that), and the worst frame around a switch is 40 ms in the median, the same as without a switch (41 ms, in the editor).
+- Measured in play mode on a large map (38 switches of 8 lights): the call takes at most 16 ms (the first one; 5-13 ms after that), and the worst frame around a switch is 40 ms in the median, the same as without a switch (41 ms, in the editor).

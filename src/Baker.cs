@@ -1652,9 +1652,12 @@ static class Baker
 			if ( leafAmb is not null )
 			{
 				// GMod's own ambient light for models, from the BSP: no s&box bake needed
-				var ambRel = $"maps/{bsp.Name}/{bsp.Name}_lightmap/ambient.txt";
+				var ambRel = $"maps/{bsp.Name}/{bsp.Name}_lightmap/ambient_half.txt";
 				var ambPath = Path.Combine( projectRoot, "Assets", ambRel );
 				Directory.CreateDirectory( Path.GetDirectoryName( ambPath )! );
+				// what older versions wrote for this map
+				try { File.Delete( Path.Combine( Path.GetDirectoryName( ambPath )!, "ambient.txt" ) ); }
+				catch ( Exception e ) when ( e is IOException or UnauthorizedAccessException ) { } // in use: it does no harm
 				// a fine probe volume around each room threshold: the opening plus a margin into the rooms on both sides
 				var thr = new List<(Vector3, Vector3)>();
 				foreach ( var (tmin, tmax, tcls) in thresholdBoxes )

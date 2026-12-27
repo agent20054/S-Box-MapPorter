@@ -2159,21 +2159,30 @@ public class MpPrtLight : MpPrtEntity
 
 	bool started;
 	bool on = true;
+	readonly List<MpPrtAmbientProbes> probes = new List<MpPrtAmbientProbes>();
 
 	protected override void Tick()
 	{
 		if ( started ) return;
 		started = true;
+		if ( Style != 0 )
+		{
+			MpPrtGmodData data = MpPrtGmodData.Of( Folder, Stamp );
+			if ( data != null ) data.Prepare( Style );
+			foreach ( MpPrtAmbientProbes p in Scene.GetAllComponents<MpPrtAmbientProbes>() ) if ( p.Has( Style ) ) probes.Add( p );
+			SwitchMap( on );
+		}
 		Set( StartOn );
 	}
 
 	void Set( bool v )
 	{
+		if ( started && Style != 0 && v == on ) return;
 		on = v;
 		foreach ( Light l in GameObject.Components.GetAll<Light>( FindMode.EverythingInSelf ) ) l.Enabled = v;
 		if ( Style == 0 ) return;
 		SwitchMap( v );
-		foreach ( MpPrtAmbientProbes p in Scene.GetAllComponents<MpPrtAmbientProbes>() ) p.Switch( Style, v );
+		foreach ( MpPrtAmbientProbes p in probes ) if ( p.IsValid ) p.Switch( Style, v );
 	}
 
 	void SwitchMap( bool v )
@@ -2191,6 +2200,7 @@ public class MpPrtLight : MpPrtEntity
 
 	public override void HandleInput( string input, string param, GameObject activator )
 	{
+		Tick();
 		string i = input.ToLower();
 		if ( i == "turnon" ) Set( true );
 		else if ( i == "turnoff" ) Set( false );

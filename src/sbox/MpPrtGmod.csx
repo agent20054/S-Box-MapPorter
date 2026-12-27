@@ -23,7 +23,7 @@ public sealed class MpPrtGmodData
 	Texture white;
 	Texture flat;
 	Texture noCube;
-	// a place in the lightmap or the vertex light for every few lights the map can turn off together: "l x y w h styles"
+	// a place in the lightmap or the vertex light for every few lights the map can turn off together: "l y w h styles"
 	string[] switchLines;
 	int[] switchStates;
 	readonly Dictionary<string, byte[]> switchFiles = new Dictionary<string, byte[]>();
@@ -69,13 +69,13 @@ public sealed class MpPrtGmodData
 		meshLines = new string[meshCount];
 		for ( int i = 0; i < meshCount; i++ ) meshLines[i] = lines[1 + cubeCount + materialCount + i];
 		models = new Model[meshCount];
-		int switchCount = head[8].ToInt();
+		int switchCount = head.Length > 8 ? head[8].ToInt() : 0;
 		switchLines = new string[switchCount];
 		switchStates = new int[switchCount];
 		for ( int i = 0; i < switchCount; i++ )
 		{
 			switchLines[i] = lines[1 + cubeCount + materialCount + meshCount + i];
-			switchStates[i] = (1 << switchLines[i].Split( ' ' )[5].Split( ',' ).Length) - 1;
+			switchStates[i] = (1 << switchLines[i].Split( ' ' )[4].Split( ',' ).Length) - 1;
 		}
 
 		lightmap = Texture.Create( lightW, lightH, ImageFormat.RGBA8888 ).WithData( FileSystem.Mounted.ReadAllBytes( folder + "/lightmap.txt" ).ToArray() ).Finish();
@@ -97,21 +97,31 @@ public sealed class MpPrtGmodData
 		for ( int i = 0; i < switchLines.Length; i++ )
 		{
 			string[] p = switchLines[i].Split( ' ' );
-			string[] styles = p[5].Split( ',' );
+			string[] styles = p[4].Split( ',' );
 			int state = 0;
 			for ( int s = 0; s < styles.Length; s++ ) if ( !stylesOff.Contains( styles[s].ToInt() ) ) state |= 1 << s;
 			if ( state == switchStates[i] ) continue;
 			switchStates[i] = state;
-			// a .tga picture of the part that switches, with this rectangle's new light copied in
+			// a .tga picture of the part that switches, with these rows' new light copied in
 			byte[] whole = SwitchFile( p[0] ), part = SwitchFile( i + "_" + state );
-			int x = p[1].ToInt(), y = p[2].ToInt(), w = p[3].ToInt() * 3, h = p[4].ToInt();
-			int stride = (whole[12] + whole[13] * 256) * 3;
-			if ( w == stride ) Array.Copy( part, 0, whole, 18 + y * stride, w * h );
-			else for ( int row = 0; row < h; row++ ) Array.Copy( part, row * w, whole, 18 + (y + row) * stride + x * 3, w );
+			Array.Copy( part, 0, whole, 18 + p[1].ToInt() * p[2].ToInt() * 3, part.Length );
 			if ( p[0] == "l" ) world = true; else props = true;
 		}
 		if ( world ) Upload( lightmap, SwitchFile( "l" ) );
 		if ( props ) Upload( vertexLight, SwitchFile( "v" ) );
+	}
+
+	/// <summary>Reads what the switch of a light needs while the map loads, so that nothing is read when it is used.</summary>
+	public void Prepare( int style )
+	{
+		for ( int i = 0; i < switchLines.Length; i++ )
+		{
+			string[] p = switchLines[i].Split( ' ' );
+			string[] styles = p[4].Split( ',' );
+			if ( Array.IndexOf( styles, style.ToString() ) < 0 ) continue;
+			SwitchFile( p[0] );
+			for ( int s = 0; s < 1 << styles.Length; s++ ) SwitchFile( i + "_" + s );
+		}
 	}
 
 	byte[] SwitchFile( string name )

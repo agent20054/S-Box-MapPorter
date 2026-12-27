@@ -80,7 +80,7 @@ sealed class GmodDraw
 
 	/// <summary>The faces that share switchable lights lie together in one rectangle of the lightmap. All those rectangles are in one
 	/// block in its corner, because the corner of a texture is all that an s&box script can replace.</summary>
-	sealed record SwitchedFaces( int[] Styles, List<int> Faces ) { public int X, Y, W, H; }
+	sealed record SwitchedFaces( int[] Styles, List<int> Faces ) { public int Y, W, H; }
 	readonly List<SwitchedFaces> switchedFaces = [];
 	readonly List<string> switchLines = [];
 	(int W, int H) switchedBlock;
@@ -232,21 +232,20 @@ sealed class GmodDraw
 		var faces = Enumerable.Range( 0, world.Faces.Length ).Where( light.Has ).ToList();
 		// a rectangle for every set of switchable lights, laid out inside first, then placed as if it were one face
 		var inside = new Dictionary<int, (int X, int Y)>();
-		foreach ( var set in faces.Where( f => light.SwitchableStyles( f ).Length > 0 ).GroupBy( f => string.Join( ',', light.SwitchableStyles( f ) ) ).OrderBy( g => g.Key, StringComparer.Ordinal ) )
+		var switchable = faces.Where( f => light.SwitchableStyles( f ).Length > 0 ).ToList();
+		if ( switchable.Count > 0 )
 		{
-			var group = new SwitchedFaces( light.SwitchableStyles( set.First() ), set.ToList() );
-			var sizes = group.Faces.Select( f => (f, light.LuxelCount( f )) ).ToList();
-			var wide = Math.Max( sizes.Max( i => i.Item2.W ), (int)MathF.Ceiling( MathF.Sqrt( sizes.Sum( i => i.Item2.W * i.Item2.H ) ) ) );
-			(group.W, group.H) = Shelves( sizes, wide, inside );
-			switchedFaces.Add( group );
-		}
-		var groups = switchedFaces.Select( ( g, i ) => (i, (g.W, g.H)) ).ToList();
-		var corners = new Dictionary<int, (int X, int Y)>();
-		if ( groups.Count > 0 ) switchedBlock = Shelves( groups, Math.Max( groups.Max( g => g.Item2.W ), (int)MathF.Ceiling( MathF.Sqrt( groups.Sum( g => g.Item2.W * g.Item2.H ) ) ) ), corners );
-		foreach ( var (i, at) in corners )
-		{
-			(switchedFaces[i].X, switchedFaces[i].Y) = at;
-			foreach ( var f in switchedFaces[i].Faces ) inside[f] = (at.X + inside[f].X, at.Y + inside[f].Y);
+			// each rectangle is as wide as the whole block: a script copies it in one go, not row by row
+			var sizes = switchable.Select( light.LuxelCount ).ToList();
+			switchedBlock.W = Math.Max( sizes.Max( i => i.W ), (int)MathF.Ceiling( MathF.Sqrt( sizes.Sum( i => i.W * i.H ) ) ) );
+			foreach ( var set in switchable.GroupBy( f => string.Join( ',', light.SwitchableStyles( f ) ) ).OrderBy( g => g.Key, StringComparer.Ordinal ) )
+			{
+				var group = new SwitchedFaces( light.SwitchableStyles( set.First() ), set.ToList() ) { Y = switchedBlock.H, W = switchedBlock.W };
+				group.H = Shelves( group.Faces.Select( f => (f, light.LuxelCount( f )) ).ToList(), group.W, inside ).H;
+				foreach ( var f in group.Faces ) inside[f] = (inside[f].X, inside[f].Y + group.Y);
+				switchedBlock.H += group.H;
+				switchedFaces.Add( group );
+			}
 		}
 		var items = faces.Where( f => !inside.ContainsKey( f ) ).Select( f => (f, light.LuxelCount( f )) ).ToList();
 		for ( ; ; atlasWidth *= 2 )
@@ -310,12 +309,12 @@ sealed class GmodDraw
 	/// <summary>What is on in one state of a few switchable lights (a bit each); every other light that starts on stays on.</summary>
 	HashSet<int> StateOf( int[] styles, int state ) => light.OnStyles.Where( s => Array.IndexOf( styles, s ) is var i && (i < 0 || (state >> i & 1) != 0) ).ToHashSet();
 
-	/// <summary>Notes a rectangle of the lightmap ("l") or of the vertex light ("v") that these lights change, with a file for
+	/// <summary>Notes the rows of the lightmap's corner ("l") or of the vertex light ("v") that these lights change, with a file for
 	/// every combination of them, made exactly as the engine adds them up.</summary>
-	void Switched( string kind, int x, int y, int w, int h, int[] styles, Func<IReadOnlySet<int>, byte[]> pixels )
+	void Switched( string kind, int y, int w, int h, int[] styles, Func<IReadOnlySet<int>, byte[]> pixels )
 	{
 		for ( var state = 0; state < 1 << styles.Length; state++ ) Write( $"switch_{switchLines.Count}_{state}", Bgr( pixels( StateOf( styles, state ) ), w, w, h ) );
-		switchLines.Add( $"{kind} {x} {y} {w} {h} {string.Join( ',', styles )}" );
+		switchLines.Add( $"{kind} {y} {w} {h} {string.Join( ',', styles )}" );
 	}
 
 	/// <summary>The corner of a picture as a .tga file: the one kind of picture an s&box script can make out of bytes and get back
@@ -345,10 +344,10 @@ sealed class GmodDraw
 		{
 			var styles = g.Styles.Where( light.OnStyles.Contains ).ToArray();
 			if ( styles.Length == 0 ) continue;
-			Switched( "l", g.X, g.Y, g.W, g.H, styles, on =>
+			Switched( "l", g.Y, g.W, g.H, styles, on =>
 			{
 				var pixels = new byte[g.W * g.H * 4];
-				foreach ( var f in g.Faces ) FacePixels( f, on, pixels, g.W, atlas[f].X - g.X, atlas[f].Y - g.Y );
+				foreach ( var f in g.Faces ) FacePixels( f, on, pixels, g.W, atlas[f].X, atlas[f].Y - g.Y );
 				return pixels;
 			} );
 		}
@@ -747,7 +746,7 @@ sealed class GmodDraw
 		{
 			Parallel.ForEach( g.Items, item => { if ( PropPixels( item, ambient, lights, light.OnStyles, pixels, 0 ) ) Interlocked.Increment( ref stored ); } );
 			if ( g.Styles.Length == 0 ) continue;
-			Switched( "v", 0, g.Row, VertexLightWidth, g.Rows, g.Styles, on =>
+			Switched( "v", g.Row, VertexLightWidth, g.Rows, g.Styles, on =>
 			{
 				var part = new byte[VertexLightWidth * g.Rows * 4];
 				Parallel.ForEach( g.Items, item => PropPixels( item, ambient, lights, on, part, g.Row * VertexLightWidth ) );

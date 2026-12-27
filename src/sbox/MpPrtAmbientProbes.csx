@@ -10,7 +10,8 @@ public sealed class MpPrtAmbientProbes : Component, Component.ExecuteInEditor
 	[Property] public string Stamp { get; set; } = "";
 	[Property] public int Cells { get; set; } = 16;
 	[Property] public int Offset { get; set; } = 0;
-	/// <summary>Lights the map can turn off here, "style:offset,...": where in the file what each adds is.</summary>
+	/// <summary>Lights the map can turn off here, and where in the file the probes are for every combination of them:
+	/// "style,style:offset,offset,offset,offset" (a bit per light; the last one is all of them on).</summary>
 	[Property] public string Switched { get; set; } = "";
 	/// <summary>Instead of a file: one ambient cube, 18 numbers (+X +Y +Z -X -Y -Z, RGB each).</summary>
 	[Property] public string Cube { get; set; } = "";
@@ -22,55 +23,31 @@ public sealed class MpPrtAmbientProbes : Component, Component.ExecuteInEditor
 	static readonly Dictionary<int, Texture> Zeros = new Dictionary<int, Texture>();
 
 	Texture own;
-	readonly HashSet<int> stylesOff = new HashSet<int>();
+	// every combination of the lights that can be turned off here, made when the map loads: a switch only picks another one
+	string[] styles;
+	Texture[] states;
+	int state;
+
+	public bool Has( int style ) { return states != null && Array.IndexOf( styles, style.ToString() ) >= 0; }
 
 	/// <summary>Takes a light of the map out of these probes, or puts it back.</summary>
 	public void Switch( int style, bool on )
 	{
-		if ( own == null || !("," + Switched).Contains( "," + style + ":" ) ) return;
-		if ( on ? !stylesOff.Remove( style ) : !stylesOff.Add( style ) ) return;
-		byte[] raw;
-		if ( !Files.TryGetValue( DataPath + Stamp, out raw ) ) return;
+		if ( !Has( style ) ) return;
+		int bit = 1 << Array.IndexOf( styles, style.ToString() );
+		int next = on ? state | bit : state & ~bit;
+		if ( next == state ) return;
+		state = next;
 		var volume = GameObject.Components.Get<LightProbeVolume>();
-		if ( volume == null ) return;
-		var before = own;
-		own = Texture.CreateVolume( Cells, Cells, Cells * 6, ImageFormat.RGBA16161616F ).WithData( Light( raw ) ).Finish();
-		volume.Texture = own;
-		before.Dispose();
+		if ( volume != null ) volume.Texture = states[state];
 	}
 
-	/// <summary>The probes' light: what is always there, and what each light that is on adds.</summary>
-	byte[] Light( byte[] raw )
+	/// <summary>Probes the file holds the way the graphics card takes them: nothing to work out.</summary>
+	Texture Ready( byte[] raw, int at )
 	{
-		var texels = Cells * Cells * Cells * 6;
-		var sum = new float[texels * 3];
-		AddTo( sum, raw, Offset );
-		if ( Switched != "" )
-		{
-			foreach ( var part in Switched.Split( ',' ) )
-			{
-				var p = part.Split( ':' );
-				if ( !stylesOff.Contains( p[0].ToInt() ) ) AddTo( sum, raw, p[1].ToInt() );
-			}
-		}
-		var data = new byte[texels * 8];
-		for ( var t = 0; t < texels; t++ )
-		{
-			for ( var ch = 0; ch < 3; ch++ ) Put( data, t * 8 + ch * 2, sum[t * 3 + ch] );
-			Put( data, t * 8 + 6, 1f );
-		}
-		return data;
-	}
-
-	static void AddTo( float[] sum, byte[] raw, int at )
-	{
-		for ( var t = 0; t < sum.Length / 3; t++ )
-		{
-			var o = at + t * 4;
-			if ( raw[o] == 0 && raw[o + 1] == 0 && raw[o + 2] == 0 ) continue;
-			var scale = MathF.Pow( 2f, (float)(sbyte)raw[o + 3] ) / 255f;
-			for ( var ch = 0; ch < 3; ch++ ) sum[t * 3 + ch] += raw[o + ch] * scale;
-		}
+		var data = new byte[Cells * Cells * Cells * 48];
+		Array.Copy( raw, at, data, 0, data.Length );
+		return Texture.CreateVolume( Cells, Cells, Cells * 6, ImageFormat.RGBA16161616F ).WithData( data ).Finish();
 	}
 
 	static Texture ZeroTexture( int n )
@@ -86,7 +63,9 @@ public sealed class MpPrtAmbientProbes : Component, Component.ExecuteInEditor
 	{
 		if ( own == null ) return;
 		var volume = GameObject.Components.Get<LightProbeVolume>();
-		if ( volume != null && volume.Texture == own ) volume.Texture = null;
+		if ( volume != null && (volume.Texture == own || states != null && volume.Texture == states[state]) ) volume.Texture = null;
+		if ( states != null ) for ( int i = 0; i < states.Length - 1; i++ ) states[i].Dispose();
+		states = null;
 		own.Dispose();
 		own = null;
 	}
@@ -114,20 +93,49 @@ public sealed class MpPrtAmbientProbes : Component, Component.ExecuteInEditor
 				volume.Texture = own;
 				return;
 			}
+			// maps converted before v144 have the probes in a smaller form, which takes a script long to read
+			bool ready = DataPath.EndsWith( "_half.txt" );
 			byte[] raw;
 			if ( !Files.TryGetValue( DataPath + Stamp, out raw ) )
 			{
 				if ( !FileSystem.Mounted.FileExists( DataPath ) ) { Log.Warning( "MapPorter: ambient light file not found: " + DataPath ); return; }
-				raw = Convert.FromBase64String( FileSystem.Mounted.ReadAllText( DataPath ) );
+				raw = ready ? FileSystem.Mounted.ReadAllBytes( DataPath ).ToArray() : Convert.FromBase64String( FileSystem.Mounted.ReadAllText( DataPath ) );
 				Files[DataPath + Stamp] = raw;
 			}
 			var n = Cells;
 			var texels = n * n * n * 6;
+			if ( ready )
+			{
+				volume.IndicesTexture = ZeroTexture( n );
+				volume.ScalarsTexture = ZeroTexture( n );
+				own = Ready( raw, Offset );
+				volume.Texture = own;
+				if ( Switched == "" || Scene.IsEditor ) return;
+				string[] parts = Switched.Split( ':' );
+				string[] offsets = parts[1].Split( ',' );
+				Texture[] all = new Texture[offsets.Length];
+				for ( int i = 0; i < all.Length - 1; i++ ) all[i] = Ready( raw, offsets[i].ToInt() );
+				all[all.Length - 1] = own;
+				styles = parts[0].Split( ',' );
+				state = all.Length - 1;
+				states = all;
+				return;
+			}
 			if ( raw.Length < Offset + texels * 4 ) { Log.Warning( "MapPorter: ambient light file is the wrong size" ); return; }
+			var data = new byte[texels * 8];
+			for ( var t = 0; t < texels; t++ )
+			{
+				var o = Offset + t * 4;
+				var scale = MathF.Pow( 2f, (float)(sbyte)raw[o + 3] ) / 255f;
+				Put( data, t * 8, raw[o] * scale );
+				Put( data, t * 8 + 2, raw[o + 1] * scale );
+				Put( data, t * 8 + 4, raw[o + 2] * scale );
+				Put( data, t * 8 + 6, 1f );
+			}
 			// no baked direct lights in this volume: light index 0 at strength 0
 			volume.IndicesTexture = ZeroTexture( n );
 			volume.ScalarsTexture = ZeroTexture( n );
-			own = Texture.CreateVolume( n, n, n * 6, ImageFormat.RGBA16161616F ).WithData( Light( raw ) ).Finish();
+			own = Texture.CreateVolume( n, n, n * 6, ImageFormat.RGBA16161616F ).WithData( data ).Finish();
 			volume.Texture = own;
 			int count;
 			Loaded.TryGetValue( DataPath, out count );

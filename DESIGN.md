@@ -385,8 +385,17 @@ writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does th
   replace the top left corner of a texture (`Texture.Update( Bitmap )`; the overloads that take bytes are closed to scripts), so all
   the rectangles are in one block there, kept as a .tga file in memory (`switch_l`, `switch_v`) that a switch copies them into.
   A prop follows at most five switchable lights; fainter ones stay on for it.
-- Ambient probes (players, moving things): each light's share is a block of its own in `ambient.txt`, and the volume adds up
-  those that are on.
+- Ambient probes (players, moving things): the volumes a switchable light reaches are stored once for every on/off combination.
 - `MpPrtLight` has the style, and gives the light back when the game stops, because the editor draws from the same data.
 - **Video memory:** measured in the editor's `devtools vram`. Maps with the lighting from before v142 load three empty 4096
   textures and three 2048 ones each (320 MiB per map); v142 and later don't use them.
+
+## v144 (2026-12-27): switching a light takes no time
+
+- v143 worked out the probes again in the script when a light was switched. A script needs tens of milliseconds for one volume,
+  and the sim room has 51: the game stood still for 1.5 seconds. Never loop over pixels, vertices or probes in a script.
+- `ambient_half.txt` has the probes as the graphics card takes them (16-bit floats), for every combination. The textures are all
+  made while the map loads, and a switch picks another one. The lightmap's files are read while the map loads too.
+- Every volume of the map used to go through such a loop when a map opened, so maps load faster as well. `ambient.txt` of maps
+  converted earlier is still read the old way.
+- Measured in play mode on `rp_republic_base` (38 switches of the sim room, jail and laser lights): the call takes at most 16 ms (the first one; 5-13 ms after that), and the worst frame around a switch is 40 ms in the median, the same as without a switch (41 ms, in the editor).

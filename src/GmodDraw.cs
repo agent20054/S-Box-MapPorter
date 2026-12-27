@@ -292,6 +292,9 @@ sealed class GmodDraw
 		return blended[material] = materialLines.Count - 1;
 	}
 
+	/// <summary>Whether a surface of the map is a real mirror.</summary>
+	public bool HasMirrors { get; private set; }
+
 	string Line( string name, bool model, bool blend )
 	{
 		if ( name == "tools/toolsblack" ) return "gmod Tint=0,0,0" + (blend ? " F_TRANSLUCENT=1" : "");
@@ -352,7 +355,21 @@ sealed class GmodDraw
 		}
 
 		var bump = (Text( "$bumpmap" ) ?? Text( "$normalmap" )) is { } bm ? TextureFile( bm ) : null;
-		if ( Text( "$envmap" ) is { } env )
+		// a real mirror (func_reflective_glass): the engine draws the scene again from the other side, and MpPrtMirrors does too.
+		// Its shader has no cubemap. What it shows of the scene behind it ($refracttexture) is left out
+		if ( shader == "lightmappedreflective" && Text( "$reflecttexture" ) is not null )
+		{
+			HasMirrors = true;
+			Set( "Mirror", "1" );
+			SetNumber( "MirrorAmount", Number( "$reflectamount", 0.8f ) );
+			SetColour( "MirrorTint", Linear( Colour( "$reflecttint" ) ) );
+			var least = Number( "$minreflectivity", 0 );
+			// without a view of what is behind it the mirror is as strong from every side
+			SetColour( "MirrorFresnel", Text( "$refracttexture" ) is null ? new( 0, 1, 1 ) : new( Number( "$maxreflectivity", 1 ) - least, Number( "$fresnelpower", 5 ), least ) );
+			if ( (Text( "$normalmap" ) is { } nm ? TextureFile( nm ) : bump) is { } mb ) Set( "MirrorBump", mb.Name );
+			if ( Text( "$envmapmask" ) is { } mm && TextureFile( mm ) is { } mirrorMask ) Set( "MirrorMask", mirrorMask.Name );
+		}
+		else if ( shader != "lightmappedreflective" && Text( "$envmap" ) is { } env )
 		{
 			// vbsp gives a world material the name of its cubemap; a model takes the one nearest to it
 			var nearest = env.Equals( "env_cubemap", StringComparison.OrdinalIgnoreCase );
@@ -370,8 +387,16 @@ sealed class GmodDraw
 				}
 				if ( Text( "$envmapmask" ) is { } em && TextureFile( em ) is { } mask ) Set( "EnvMask", mask.Name );
 				if ( Flag( "$basealphaenvmapmask" ) ) Set( "BaseAlphaMask", "1" );
-				SetNumber( "EnvContrast", Number( "$envmapcontrast", 0 ) );
-				SetNumber( "EnvSaturation", Number( "$envmapsaturation", 1 ) );
+				float contrast = Number( "$envmapcontrast", 0 ), saturation = Number( "$envmapsaturation", 1 );
+				// the world's shader has a fast path that only knows a contrast of 0 or 1, and no saturation. The engine takes it
+				// unless the material has a fresnel reflection, a glow colour, or both a contrast in between and a saturation
+				if ( !likeModel && Number( "$fresnelreflection", 1 ) == 1 && (!selfIllum || Colour( "$selfillumtint" ) == Vector3.One) && (contrast is 0 or 1 || saturation == 1) )
+				{
+					contrast = contrast == 1 ? 1 : 0;
+					saturation = 1;
+				}
+				SetNumber( "EnvContrast", contrast );
+				SetNumber( "EnvSaturation", saturation );
 				if ( !likeModel || Text( "$fresnelreflection" ) is not null ) SetNumber( "Fresnel", Number( "$fresnelreflection", 1 ) );
 			}
 		}

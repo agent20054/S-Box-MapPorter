@@ -761,7 +761,7 @@ static class Baker
 			}
 			if ( cls is "env_sprite" or "env_glow" or "point_spotlight" or "env_laser" )
 			{
-				// Source's glow sprites and beams: s&box's sprite and line renderers with the same texture, colour and size
+				// Source's glows, drawn as Source draws them (sbox/MpPrtGlow.csx); a sprite that isn't added to the picture is a plain sprite
 				float SN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
 				var sflags = (int)SN( "spawnflags", 0 );
 				var rmode = (int)SN( "rendermode", cls == "point_spotlight" ? 0 : 9 );
@@ -773,64 +773,62 @@ static class Baker
 				var startOn = cls is "env_sprite" or "env_glow" ? tname.Length == 0 || (sflags & 1) != 0 : (sflags & 1) != 0;
 				var rgo = GameObject( name, origin, FromAngles( ang.X, ang.Y, ang.Z ) );
 				var made = false;
+				void Glow( int kind, string image, Vector3 tint, float size, float proxy, Vector3 to = default, string? halo = null, float scroll = 0 )
+				{
+					to = Vector3.Transform( to, Quaternion.Inverse( FromAngles( ang.X, ang.Y, ang.Z ) ) );
+					AddComponent( rgo, Component( "MpPrtGlow", ("Kind", kind), ("Image", TextureJson( image )), ("Halo", halo is null ? null : TextureJson( halo )),
+						("Tint", $"{F( tint.X )},{F( tint.Y )},{F( tint.Z )}"), ("Size", size), ("Proxy", proxy), ("Scroll", scroll), ("End", $"{F( to.X )},{F( to.Y )},{F( to.Z )}") ) );
+					made = true;
+				}
 				if ( cls is "env_sprite" or "env_glow" )
 				{
-					var additive = rmode is 3 or 5 or 9;
-					if ( mats.SpriteTexture( K( "model" ), additive ) is { } tex )
+					var scale = SN( "scale", 1 );
+					if ( scale <= 0 ) scale = 1;
+					if ( rmode is 3 or 5 or 9 )
 					{
-						var scale = SN( "scale", 1 );
-						if ( scale <= 0 ) scale = 1;
+						if ( mats.GlowTexture( K( "model" ) ) is { } glow )
+						{
+							Glow( rmode switch { 9 => 0, 3 => 1, _ => 2 }, glow.Png, col * amt * hdr, glow.W * scale / 2, SN( "GlowProxySize", 2 ) );
+							sprites++;
+						}
+					}
+					else if ( mats.SpriteTexture( K( "model" ), false ) is { } tex )
+					{
 						var size = tex.W * scale;
-						var c = additive ? col * amt * hdr : col * hdr;
+						var c = col * hdr;
 						AddComponent( rgo, Component( "Sandbox.SpriteRenderer", ("Sprite", SpriteJson( tex.Png )), ("Size", $"{F( size )},{F( size )}"),
-							("Color", $"{F( c.X )},{F( c.Y )},{F( c.Z )},{F( additive ? 1 : amt )}"), ("Additive", additive), ("Billboard", "Always"),
+							("Color", $"{F( c.X )},{F( c.Y )},{F( c.Z )},{F( amt )}"), ("Additive", false), ("Billboard", "Always"),
 							("Lighting", false), ("Shadows", false), ("Opaque", false), ("FogStrength", 1) ) );
 						made = true; sprites++;
 					}
 				}
+				else if ( cls == "point_spotlight" )
+				{
+					// a cone until it hits something or reaches its length (CPointSpotlight::SpotlightCreate; only one that hangs on
+					// a moving entity goes on updating, and further), and a halo at the lamp
+					var length = SN( "spotlightlength", 500 ); if ( length <= 0 ) length = 500;
+					var width = SN( "spotlightwidth", 50 ); if ( width <= 0 ) width = 10;
+					var way = AngleForward( ang ) * length;
+					if ( mats.GlowTexture( "sprites/glow_test02.vmt" ) is { } cone )
+					{
+						Glow( 4, cone.Png, col * hdr, MathF.Min( width, 102.3f ), 8, way * world.TraceSolid( origin, origin + way ), mats.GlowTexture( "sprites/light_glow03.vmt" )?.Png );
+						beams++;
+					}
+				}
 				else
 				{
-					// the beam: point_spotlight's glow_test02 beam runs until it hits something (up to twice its length) and fades
-					// out over its length; env_laser's beam runs to its LaserTarget entity
-					var start = origin; Vector3 end; float w0, w1, bright; string? beamTex;
-					if ( cls == "point_spotlight" )
+					// env_laser's beam runs to its LaserTarget entity
+					var tgt = K( "LaserTarget" );
+					var te = ents.FirstOrDefault( x => x.TryGetValue( "targetname", out var t ) && t.Count > 0 && t[0].Equals( tgt, StringComparison.OrdinalIgnoreCase ) );
+					var end = te is not null && te.TryGetValue( "origin", out var to ) ? ParseVec( to[0] ) : origin + AngleForward( ang ) * 512;
+					// an entity's "renderamt" only counts with a render mode (C_BaseEntity::ComputeFxBlend): without one the beam is at
+					// full brightness
+					var bright = SN( "rendermode", 0 ) == 0 ? 1 : amt;
+					if ( mats.GlowTexture( K( "texture" ) ?? "sprites/laserbeam.vmt" ) is { } laser )
 					{
-						var maxLen = SN( "spotlightlength", 500 ); if ( maxLen <= 0 ) maxLen = 500;
-						var goal = SN( "spotlightwidth", 50 );
-						var dir = AngleForward( ang );
-						var len = world.TraceSolid( origin, origin + dir * 2 * maxLen ) * 2 * maxLen;
-						end = origin + dir * MathF.Min( len, maxLen );
-						w0 = goal; w1 = Math.Clamp( goal * MathF.Min( len, maxLen ) / maxLen, 0, 102.4f );
-						bright = 64 / 255f; beamTex = "sprites/glow_test02.vmt";
+						Glow( 3, laser.Png, col * bright * hdr, SN( "width", 2 ), 2, end - origin, scroll: SN( "TextureScroll", 0 ) );
+						beams++;
 					}
-					else
-					{
-						var tgt = K( "LaserTarget" );
-						var te = ents.FirstOrDefault( x => x.TryGetValue( "targetname", out var t ) && t.Count > 0 && t[0].Equals( tgt, StringComparison.OrdinalIgnoreCase ) );
-						end = te is not null && te.TryGetValue( "origin", out var to ) ? ParseVec( to[0] ) : origin + AngleForward( ang ) * 512;
-						// an entity's "renderamt" only counts with a render mode (C_BaseEntity::ComputeFxBlend): without one the beam is at
-						// full brightness
-						w0 = w1 = SN( "width", 2 ); bright = SN( "rendermode", 0 ) == 0 ? 1 : amt; beamTex = K( "texture" ) ?? "sprites/laserbeam.vmt";
-					}
-					var tex = mats.SpriteTexture( beamTex, true );
-					var c0 = col * bright * hdr;
-					var c1 = cls == "point_spotlight" ? Vector3.Zero : c0;
-					var wmax = MathF.Max( MathF.Max( w0, w1 ), 0.01f );
-					var lr = Component( "Sandbox.LineRenderer", ("UseVectorPoints", true),
-						("VectorPoints", new JsonArray( (JsonNode)$"{F( start.X )},{F( start.Y )},{F( start.Z )}", (JsonNode)$"{F( end.X )},{F( end.Y )},{F( end.Z )}" )),
-						("Face", "Camera"), ("Additive", true), ("Opaque", false), ("Lighting", false), ("CastShadows", false), ("FogStrength", 1),
-						("StartCap", "None"), ("EndCap", "None"), ("SplineInterpolation", 1), ("DepthFeather", 8),
-						("Color", new JsonObject { ["blend"] = "Linear", ["color"] = new JsonArray(
-							new JsonObject { ["t"] = 0, ["c"] = $"{F( c0.X )},{F( c0.Y )},{F( c0.Z )},1" },
-							new JsonObject { ["t"] = 1, ["c"] = $"{F( c1.X )},{F( c1.Y )},{F( c1.Z )},1" } ), ["alpha"] = new JsonArray() }),
-						("Width", new JsonObject { ["rangey"] = $"0,{F( wmax )}", ["frames"] = new JsonArray(
-							new JsonObject { ["x"] = 0, ["y"] = w0 / wmax, ["in"] = 0, ["out"] = 0, ["mode"] = "Mirrored" },
-							new JsonObject { ["x"] = 1, ["y"] = w1 / wmax, ["in"] = 0, ["out"] = 0, ["mode"] = "Mirrored" } ) }),
-						("Texturing", new JsonObject { ["Texture"] = tex is { } bt ? TextureJson( bt.Png ) : null, ["Material"] = null, ["WorldSpace"] = false,
-							["UnitsPerTexture"] = 10, ["Scale"] = 1, ["Offset"] = 0, ["Scroll"] = 0, ["FilterMode"] = "Bilinear", ["TextureAddressMode"] = "Clamp", ["Clamp"] = true }) );
-					// (the line renderer's points are world positions, as it reads its GameObject points)
-					AddComponent( rgo, lr );
-					made = true; beams++;
 				}
 				if ( made )
 				{
@@ -1773,7 +1771,7 @@ static class Baker
 			};
 		}
 
-		roots.Add( (JsonNode)Display( gmLight?.Hdr ?? false, ents, colorCorrections > 0 ) );
+		roots.Add( (JsonNode)Display( gmLight?.Hdr ?? false, ents, colorCorrections > 0, sprites + beams > 0, gmod?.HasMirrors ?? false ) );
 		w( $"  display: {(gmLight?.Hdr ?? false ? "Source's HDR auto exposure" : "LDR, no tonemapping or exposure")}, as in GMod" + (colorCorrections > 0 ? $"; {colorCorrections} color_correction" : "") );
 
 		var info = GameObject( "Scene Information", Vector3.Zero, Quaternion.Identity );
@@ -2309,7 +2307,7 @@ static class Baker
 
 	static void WriteRuntimeCode( string projectRoot, Action<string> w )
 	{
-		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtGmod.csx", "mapporter_gmod.shader", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader" } )
+		foreach ( var name in new[] { "MpPrtEntities.csx", "MpPrtEffects.csx", "MpPrtNavigation.csx", "MpPrtGmod.csx", "mapporter_gmod.shader", "MpPrtLightmapProbe.csx", "MpPrtAmbientProbes.csx", "MpPrtColorCorrection.csx", "mapporter_color_correction.shader", "MpPrtGlow.csx", "mapporter_glow.shader", "MpPrtMirror.csx", "mapporter_mirror.shader" } )
 		{
 			using var res = typeof( Baker ).Assembly.GetManifestResourceStream( name );
 			if ( res is null ) continue;
@@ -2616,7 +2614,7 @@ static class Baker
 	/// <summary>How the finished picture reaches the screen. s&box's own camera applies a film curve (AgX), an exposure of up
 	/// to 3x and bloom, which wash bright colours out to white. GMod shows an LDR map's light as it is, and an HDR map's
 	/// times an auto exposure (env_tonemap_controller's range), both clipped at white.</summary>
-	static JsonObject Display( bool hdr, List<Dictionary<string, List<string>>> ents, bool colorCorrection )
+	static JsonObject Display( bool hdr, List<Dictionary<string, List<string>>> ents, bool colorCorrection, bool glows, bool mirrors )
 	{
 		float min = 1, max = 1;
 		if ( hdr )
@@ -2641,6 +2639,8 @@ static class Baker
 		AddComponent( go, Component( "Sandbox.Tonemapping", ("__version", 3), ("Mode", "Linear"), ("ExposureMethod", "RGB"), ("AutoExposureEnabled", hdr),
 			("MinimumExposure", min), ("MaximumExposure", max), ("ExposureCompensation", 0), ("Rate", 1) ) );
 		if ( !hdr ) AddComponent( go, Component( "Sandbox.Bloom", ("__version", 1), ("Strength", 0) ) );
+		if ( mirrors ) AddComponent( go, Component( "MpPrtMirrors" ) );
+		if ( glows ) AddComponent( go, Component( "MpPrtGlows" ) );
 		if ( colorCorrection ) AddComponent( go, Component( "MpPrtColorGrade" ) );
 		return go;
 	}

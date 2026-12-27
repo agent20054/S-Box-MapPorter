@@ -608,16 +608,19 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 		bool Flag( string k ) => kv.TryGetValue( k, out var v ) && v.Trim() is "1" or "true";
 	}
 
+	/// <summary>The texture of a glow (MpPrtGlow) as Source adds it to the picture: its colour times its alpha.</summary>
+	public (string Png, int W, int H)? GlowTexture( string? model ) => SpriteTexture( model, true, true );
+
 	readonly Dictionary<string, (string Png, int W, int H)?> sprites = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>A sprite's (env_sprite, beams) texture as a PNG s&box loads directly, with the frame size in pixels.
 	/// Additive sprites keep full alpha: like Source, their black is what makes them see-through.</summary>
-	public (string Png, int W, int H)? SpriteTexture( string? model, bool additive )
+	public (string Png, int W, int H)? SpriteTexture( string? model, bool additive, bool glow = false )
 	{
 		if ( string.IsNullOrWhiteSpace( model ) ) return null;
 		var mat = Regex.Replace( Paths.Norm( model ), @"^materials/", "" );
 		mat = Regex.Replace( mat, @"\.(vmt|spr)$", "", RegexOptions.IgnoreCase );
-		var key = mat + (additive ? "|a" : "");
+		var key = mat + (glow ? "|g" : additive ? "|a" : "");
 		if ( sprites.TryGetValue( key, out var have ) ) return have;
 		(string, int, int)? result = null;
 		var vmt = LoadVmt( mat );
@@ -634,9 +637,14 @@ sealed class MaterialConverter( ScanResult content, string assetsRoot, Action<st
 				if ( additive || !img.HasAlpha )
 				{
 					rgba = (byte[])rgba.Clone();
-					for ( var i = 3; i < rgba.Length; i += 4 ) rgba[i] = 255;
+					for ( var i = 3; i < rgba.Length; i += 4 )
+					{
+						if ( glow && img.HasAlpha )
+							for ( var c = i - 3; c < i; c++ ) rgba[c] = (byte)((rgba[c] * rgba[i] + 127) / 255);
+						rgba[i] = 255;
+					}
 				}
-				var outRel = $"{vtf[..^4]}_sprite{(additive ? "_add" : "")}.png";
+				var outRel = $"{vtf[..^4]}_sprite{(glow ? "_glow" : additive ? "_add" : "")}.png";
 				var outPath = Path.Combine( assetsRoot, outRel );
 				Directory.CreateDirectory( Path.GetDirectoryName( outPath )! );
 				LightmapWriter.WritePngRgba( outPath, img.Width, img.Height, rgba );

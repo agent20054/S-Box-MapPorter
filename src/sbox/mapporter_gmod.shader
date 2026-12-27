@@ -9,6 +9,8 @@ import sbox.surface.v1;
 [Attribute( "GmodLightBase" )] float g_flGmodLightBase = 0;
 // The env_cubemap an object reflects, all of it the same one. The world's surfaces mostly have theirs in their material
 [Attribute( "GmodEnv" ), Srgb] TextureCube g_tGmodEnv;
+// While a mirror is drawn: its plane. A camera behind it is the one looking out of the mirror
+[Attribute( "GmodMirror" )] float4 g_vGmodMirror = 0;
 
 public struct GmodVaryings
 {
@@ -60,6 +62,8 @@ public struct MapPorterGmod : ISurface
 
 	public void Vertex( inout WorldVertexInput v, inout Varyings values )
 	{
+		if ( dot( g_vGmodMirror.xyz, v.Camera ) < g_vGmodMirror.w && dot( g_vGmodMirror.xyz, v.Position ) < g_vGmodMirror.w - 1 )
+			v.Position = asfloat( 0x7fc00000 );
 		if ( LightSource < 1.5 ) return;
 		int index = (int)( g_flGmodLightBase + dot( round( values.Light.rgb * 255 ), float3( 1, 256, 65536 ) ) + 0.5 );
 		uint width, height;

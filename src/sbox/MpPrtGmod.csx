@@ -134,6 +134,7 @@ public sealed class MpPrtGmodData
 				int eq = p[i].IndexOf( '=' );
 				if ( eq < 0 ) continue;
 				string name = p[i].Substring( 0, eq ), value = p[i].Substring( eq + 1 );
+				if ( name.StartsWith( "Mirror" ) ) continue; // drawn over it by MpPrtMirrors
 				if ( name.StartsWith( "F_" ) ) m.SetFeature( name, value.ToInt() );
 				else if ( name == "Env" ) m.Set( name, CubeOf( value.ToInt() ) );
 				else if ( name == "Bump" ) m.Set( name, TextureOf( value, flat ) );
@@ -165,17 +166,81 @@ public sealed class MpPrtGmodData
 		return all;
 	}
 
+	/// <summary>What a mesh is made of, read from its file.</summary>
+	void Geometry( int index, string[] p, out Vertex[] vertices, out int[] indices )
+	{
+		int vertexCount = p[0].ToInt(), indexCount = p[1].ToInt();
+		byte[] file = FileSystem.Mounted.ReadAllBytes( folder + "/mesh_" + index + ".txt" ).ToArray();
+		int vertexBytes = file.Length - indexCount * 4;
+		vertices = TypeLibrary.FromBytes<Vertex[]>( Packed( TypeLibrary.ToBytes( new Vertex[1] ), vertexBytes / vertexCount, vertexCount, file, 0, vertexBytes ) );
+		indices = TypeLibrary.FromBytes<int[]>( Packed( TypeLibrary.ToBytes( new int[1] ), 4, indexCount, file, vertexBytes, indexCount * 4 ) );
+	}
+
+	/// <summary>Adds the mirrors in a mesh, standing at a place: its triangles whose material has one.</summary>
+	public void MirrorsOf( int index, Transform place, List<MpPrtMirror> mirrors )
+	{
+		if ( index < 0 || index >= meshLines.Length ) return;
+		string[] p = meshLines[index].Split( ' ' );
+		Vertex[] vertices = null;
+		int[] indices = null;
+		for ( int part = 8; part + 2 < p.Length; part += 3 )
+		{
+			string line = materialLines[p[part].ToInt()];
+			if ( !line.Contains( " Mirror=1" ) ) continue;
+			if ( vertices == null ) Geometry( index, p, out vertices, out indices );
+			int first = p[part + 1].ToInt(), stop = first + p[part + 2].ToInt();
+			for ( int i = first; i + 2 < stop; i += 3 )
+			{
+				Vector3 at = place.PointToWorld( vertices[indices[i]].Position );
+				Vector3 normal = (place.Rotation * vertices[indices[i]].Normal).Normal;
+				MpPrtMirror mirror = null;
+				foreach ( MpPrtMirror m in mirrors ) if ( m.Line == line && Vector3.Dot( m.Normal, normal ) > 0.9999f && MathF.Abs( Vector3.Dot( at - m.Position, normal ) ) < 1 ) { mirror = m; break; }
+				if ( mirror == null )
+				{
+					mirror = new MpPrtMirror();
+					mirror.Line = line;
+					mirror.Position = at;
+					mirror.Normal = normal;
+					mirror.Bounds = new BBox( at, at );
+					mirror.Bump = flat;
+					mirror.Mask = white;
+					foreach ( string field in line.Split( ' ' ) )
+					{
+						int eq = field.IndexOf( '=' );
+						if ( eq < 0 ) continue;
+						string name = field.Substring( 0, eq ), value = field.Substring( eq + 1 );
+						string[] v = value.Split( ',' );
+						if ( name == "MirrorBump" ) mirror.Bump = TextureOf( value, flat );
+						else if ( name == "MirrorMask" ) mirror.Mask = TextureOf( value, white );
+						else if ( name == "MirrorAmount" ) mirror.Amount = value.ToFloat();
+						else if ( name == "MirrorTint" ) mirror.Tint = new Vector3( v[0].ToFloat(), v[1].ToFloat(), v[2].ToFloat() );
+						else if ( name == "MirrorFresnel" ) mirror.Fresnel = new Vector3( v[0].ToFloat(), v[1].ToFloat(), v[2].ToFloat() );
+					}
+					mirrors.Add( mirror );
+				}
+				for ( int c = 0; c < 3; c++ )
+				{
+					Vertex x = vertices[indices[i + c]];
+					x.Position = place.PointToWorld( x.Position );
+					x.Normal = normal;
+					Vector3 t = place.Rotation * new Vector3( x.Tangent.x, x.Tangent.y, x.Tangent.z );
+					x.Tangent = new Vector4( t.x, t.y, t.z, x.Tangent.w );
+					mirror.Vertices.Add( x );
+					mirror.Bounds = mirror.Bounds.AddPoint( x.Position );
+				}
+			}
+		}
+	}
+
 	public Model ModelOf( int index )
 	{
 		if ( index < 0 || index >= models.Length ) return null;
 		if ( models[index] != null ) return models[index];
 		// vertices, indices, the corners of its box, then for each material its number, first index and how many
 		string[] p = meshLines[index].Split( ' ' );
-		int vertexCount = p[0].ToInt(), indexCount = p[1].ToInt();
-		byte[] file = FileSystem.Mounted.ReadAllBytes( folder + "/mesh_" + index + ".txt" ).ToArray();
-		int vertexBytes = file.Length - indexCount * 4;
-		Vertex[] vertices = TypeLibrary.FromBytes<Vertex[]>( Packed( TypeLibrary.ToBytes( new Vertex[1] ), vertexBytes / vertexCount, vertexCount, file, 0, vertexBytes ) );
-		int[] indices = TypeLibrary.FromBytes<int[]>( Packed( TypeLibrary.ToBytes( new int[1] ), 4, indexCount, file, vertexBytes, indexCount * 4 ) );
+		Vertex[] vertices;
+		int[] indices;
+		Geometry( index, p, out vertices, out indices );
 		Mesh mesh = new Mesh( MaterialOf( p[8].ToInt() ) );
 		mesh.CreateVertexBuffer<Vertex>( vertices.Length, new List<Vertex>( vertices ) );
 		mesh.CreateIndexBuffer( indices.Length, new List<int>( indices ) );
@@ -187,6 +252,23 @@ public sealed class MpPrtGmodData
 		models[index] = builder.Create();
 		return models[index];
 	}
+}
+
+/// <summary>The mirror surfaces of a map that lie in one plane and share a material.</summary>
+public sealed class MpPrtMirror
+{
+	public string Line;
+	public Vector3 Position;
+	public Vector3 Normal;
+	public BBox Bounds;
+	public Texture Bump;
+	public Texture Mask;
+	public float Amount;
+	public Vector3 Tint;
+	/// <summary>Added at a glance, the power it grows with, seen head on.</summary>
+	public Vector3 Fresnel;
+	public readonly List<Vertex> Vertices = new List<Vertex>();
+	public GpuBuffer<Vertex> Buffer;
 }
 
 /// <summary>Gives the ModelRenderer beside it a piece of the map to draw, with its light.</summary>

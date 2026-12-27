@@ -2268,6 +2268,7 @@ public class MpPrtRenderToggle : MpPrtEntity
 		on = v;
 		foreach ( SpriteRenderer r in GameObject.Components.GetAll<SpriteRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
 		foreach ( LineRenderer r in GameObject.Components.GetAll<LineRenderer>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
+		foreach ( MpPrtGlow r in GameObject.Components.GetAll<MpPrtGlow>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
 		foreach ( ParticleEmitter r in GameObject.Components.GetAll<ParticleEmitter>( FindMode.EverythingInSelfAndDescendants ) ) r.Enabled = v;
 	}
 

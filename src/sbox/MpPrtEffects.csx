@@ -588,87 +588,314 @@ public class MpPrtBubbles : MpPrtEntity
 	}
 }
 
-/// <summary>env_spark: throws electric sparks, now and then by itself while it is on, or when told to.</summary>
+/// <summary>env_spark: throws electric sparks, now and then by itself while it is on, or when told to. A copy of what Source does:
+/// CEnvSpark for when, FX_ElectricSpark for what flies, CParticleCollision for how it falls and bounces. The sparks move here
+/// and s&box's particles only draw them, each as a ribbon as long and wide as Source draws it (CTrailParticles).</summary>
 public class MpPrtSpark : MpPrtEntity
 {
 	[Property] public bool StartOn { get; set; }
 	/// <summary>The longest wait between two sparks while it is on.</summary>
 	[Property] public float MaxDelay { get; set; }
-	[Property] public float Magnitude { get; set; } = 1;
-	[Property] public float TrailLength { get; set; } = 1;
-	[Property] public bool Glow { get; set; }
+	[Property] public int Magnitude { get; set; } = 1;
+	[Property] public int TrailLength { get; set; } = 1;
 	/// <summary>The sparks fly the way it faces, not every way.</summary>
 	[Property] public bool Directional { get; set; }
 	[Property] public string SparkSound { get; set; } = "";
+	[Property, TextArea] public string OnSpark { get; set; } = "";
 
-	ParticleEffect effect;
-	SpriteRenderer flash;
+	// what draws them; the glow is only there with the spawnflag for it
+	[Property] public ParticleEffect Trails { get; set; }
+	[Property] public ParticleEffect Flares { get; set; }
+	[Property] public ParticleEffect Smoke { get; set; }
+	[Property] public ParticleEffect Glow { get; set; }
+	/// <summary>How much wider the spark's picture is than it is high, which s&box multiplies a particle's width by.</summary>
+	[Property] public float TrailAspect { get; set; } = 0.5f;
+	[Property] public float GlowSize { get; set; }
+
+	class Bit
+	{
+		public Particle P;
+		public Vector3 At;
+		public Vector3 Speed;
+		public float Age;
+		public float Life;
+		public float Width;
+		public float Length;
+		// the few big ones fall faster, and bounce
+		public bool Big;
+	}
+
+	// a picture that always faces the camera: the flares, the smoke and the glow
+	class Puff
+	{
+		public Particle P;
+		public Vector3 At;
+		public Vector3 Speed;
+		public float Age;
+		public float Life;
+		// from the middle to the edge
+		public float FromSize, ToSize;
+		public float FromAlpha, ToAlpha;
+		public float Roll, RollSpeed;
+		// drawn over what's in front of it, if the spark itself is in sight
+		public bool OnTop;
+		public bool Fades;
+	}
+
+	List<Bit> bits = new List<Bit>();
+	List<Puff> puffs = new List<Puff>();
+	// the walls around it that big sparks can bounce off
+	List<Vector3> wallNormals = new List<Vector3>();
+	List<float> wallDistances = new List<float>();
 	bool started;
 	bool on;
 	float next;
-	float flashEnds;
 
-	protected override bool Busy() { return on || flashEnds > 0; }
+	protected override bool Busy() { return on; }
 
 	float Delay() { return 0.1f + Game.Random.Float( 0, Math.Max( MaxDelay, 0 ) ); }
 
 	protected override void Tick()
 	{
-		if ( !started ) { started = true; on = StartOn; next = Time.Now + Delay(); }
-		if ( flashEnds > 0 && Time.Now >= flashEnds )
-		{
-			flashEnds = 0;
-			if ( flash != null ) flash.Enabled = false;
-		}
+		if ( !started ) { started = true; on = StartOn; next = Time.Now + 0.1f + Game.Random.Float( 0, 1.5f ); }
 		if ( !on || Time.Now < next ) return;
 		next = Time.Now + Delay();
-		Spark();
+		Spark( GameObject );
 	}
 
 	public override void HandleInput( string input, string param, GameObject activator )
 	{
 		string i = input.ToLower();
-		started = true;
 		if ( i == "startspark" ) SetOn( true );
 		else if ( i == "stopspark" ) SetOn( false );
 		else if ( i == "togglespark" ) SetOn( !on );
-		else if ( i == "sparkonce" ) { Spark(); Wake(); }
+		// Source stops one that was on after this
+		else if ( i == "sparkonce" ) { SetOn( false ); Spark( activator ); }
 	}
 
 	void SetOn( bool want )
 	{
+		started = true;
 		on = want;
-		next = Time.Now + Delay();
+		next = Time.Now;
 		if ( on ) Wake();
 	}
 
-	void Spark()
+	void Spark( GameObject activator )
 	{
-		if ( effect == null ) effect = GameObject.Components.Get<ParticleEffect>( FindMode.EverythingInSelfAndDescendants );
-		if ( effect == null ) return;
 		if ( SparkSound != "" ) Sound.Play( SparkSound, WorldPosition );
-		// a few that fly far and fall, and a burst of short ones
-		int few = (int)(Magnitude * Magnitude * Game.Random.Float( 2, 4 ));
-		for ( int i = 0; i < few; i++ ) Bit( Magnitude * Game.Random.Float( 1, 2 ), Magnitude * Game.Random.Float( 64, 128 ), 1.75f );
-		int many = (int)(Magnitude * Game.Random.Float( 16, 32 ));
-		for ( int i = 0; i < many; i++ ) Bit( Magnitude * Game.Random.Float( 0.1f, 0.2f ), Magnitude * Game.Random.Float( 128, 256 ), 1 );
-		if ( flash == null ) flash = GameObject.Components.Get<SpriteRenderer>( FindMode.EverythingInSelfAndDescendants );
-		if ( flash == null ) return;
-		float size = Magnitude * Game.Random.Float( 12, 24 ) * (Glow ? 2 : 1);
-		flash.Size = new Vector2( size, size );
-		flash.Enabled = true;
-		flashEnds = Time.Now + 0.1f;
+		Fire( OnSpark, activator );
+		Vector3 at = WorldPosition;
+		Vector3 way = Directional ? WorldRotation.Forward : Vector3.Zero;
+		if ( Trails != null )
+		{
+			FindWalls( at );
+			int few = (int)(Magnitude * Magnitude * Game.Random.Float( 2, 4 ));
+			for ( int i = 0; i < few; i++ )
+			{
+				Vector3 dir = new Vector3( Game.Random.Float( -1, 1 ), Game.Random.Float( -1, 1 ), Game.Random.Float( 0.5f, 1 ) ) + way * 2;
+				Throw( at, dir.Normal * Game.Random.Float( 64, 300 ), Magnitude * Game.Random.Float( 1, 2 ), Game.Random.Float( 2, 5 ), TrailLength * Game.Random.Float( 0.02f, 0.05f ), true );
+			}
+			int many = Magnitude * Game.Random.Int( 16, 32 );
+			for ( int i = 0; i < many; i++ )
+			{
+				Vector3 dir = new Vector3( Game.Random.Float( -1, 1 ), Game.Random.Float( -1, 1 ), Game.Random.Float( -1, 1 ) ) + way;
+				Throw( at, dir.Normal * Game.Random.Float( 128, 256 ), Magnitude * Game.Random.Float( 0.1f, 0.2f ), Game.Random.Float( 2, 4 ), TrailLength * Game.Random.Float( 0.02f, 0.03f ), false );
+			}
+		}
+		// Source removes all of these after 0.2 seconds, though the smoke is made to last a second
+		Puff inner = Show( Flares, at, 0.2f, Magnitude * Game.Random.Int( 4, 8 ), 0, 1, 1, 1 );
+		if ( inner != null ) inner.OnTop = true;
+		float dim = Game.Random.Int( 32, 64 ) / 255f;
+		Puff outer = Show( Flares, at, 0.2f, Magnitude * Game.Random.Int( 32, 64 ), 0, dim, dim, 0 );
+		if ( outer != null ) { outer.OnTop = true; outer.RollSpeed = Game.Random.Float( -1, 1 ) * 57.29578f; }
+		int small = Game.Random.Int( 4, 8 );
+		Puff smoke = Show( Smoke, at + new Vector3( Game.Random.Float( -4, 4 ), Game.Random.Float( -4, 4 ), 0 ), 1, small, small * 4, 1, Game.Random.Int( 16, 32 ) / 255f, 0 );
+		if ( smoke != null )
+		{
+			smoke.Speed = new Vector3( Game.Random.Float( -16, 16 ), Game.Random.Float( -16, 16 ), 16 );
+			smoke.RollSpeed = Game.Random.Float( -2, 2 ) * 57.29578f;
+			smoke.P.Color = new Color( 1, 1, Linear( 200 / 255f ), 1 );
+		}
+		Puff glow = Show( Glow, at, 0.2f, GlowSize * 0.5f, GlowSize * 0.5f, 1, 25 / 255f, 25 / 255f );
+		if ( glow != null ) { glow.Fades = false; glow.Roll = 0; }
+		Draw( 0 );
 	}
 
-	void Bit( float life, float speed, float half )
+	static float Linear( float gamma ) { return MathF.Pow( gamma, 2.2f ); }
+
+	void Throw( Vector3 at, Vector3 speed, float life, float width, float length, bool big )
 	{
-		if ( effect.IsFull ) return;
-		Particle p = effect.Emit( WorldPosition );
-		if ( p == null ) return;
-		Vector3 way = new Vector3( Game.Random.Float( -1, 1 ), Game.Random.Float( -1, 1 ), Game.Random.Float( -1, 1 ) );
-		if ( Directional ) way = WorldRotation.Forward + way * 0.5f;
-		p.Velocity = way.Normal * speed;
-		p.Size = new Vector3( half, half, half );
-		p.DeathTime = p.BornTime + life;
+		Trails.Paused = true;
+		if ( Trails.IsFull ) return;
+		Bit b = new Bit();
+		b.P = Trails.Emit( at, 0 );
+		if ( b.P == null ) return;
+		b.At = at;
+		b.Speed = speed;
+		b.Life = life;
+		b.Width = width;
+		b.Length = length;
+		b.Big = big;
+		bits.Add( b );
+	}
+
+	Puff Show( ParticleEffect effect, Vector3 at, float life, float fromSize, float toSize, float bright, float fromAlpha, float toAlpha )
+	{
+		if ( effect == null ) return null;
+		effect.Paused = true;
+		if ( effect.IsFull ) return null;
+		Puff u = new Puff();
+		u.P = effect.Emit( at, 0 );
+		if ( u.P == null ) return null;
+		float tint = Linear( bright );
+		u.P.Color = new Color( tint, tint, tint, 1 );
+		u.At = at;
+		u.Life = life;
+		u.FromSize = fromSize;
+		u.ToSize = toSize;
+		u.FromAlpha = fromAlpha;
+		u.ToAlpha = toAlpha;
+		u.Roll = Game.Random.Float( 0, 360 );
+		u.Fades = true;
+		puffs.Add( u );
+		return u;
+	}
+
+	protected override void OnUpdate()
+	{
+		if ( bits.Count > 0 || puffs.Count > 0 ) Draw( Time.Delta );
+	}
+
+	void Draw( float step )
+	{
+		for ( int i = bits.Count - 1; i >= 0; i-- )
+		{
+			Bit b = bits[i];
+			if ( step > 0 ) Move( b, step );
+			b.Age += step;
+			if ( b.Age >= b.Life ) { b.P.Kill(); bits.RemoveAt( i ); continue; }
+			// as long as the way it goes in this time, less and less of it, from where it is forwards
+			Vector3 tail = b.Speed * Math.Max( b.Length * (1 - b.Age / b.Life), 0.01f );
+			b.P.Velocity = tail;
+			b.P.Position = b.At + tail;
+			float wide = b.Width / TrailAspect;
+			b.P.Size = new Vector3( wide, wide, wide );
+		}
+		if ( puffs.Count == 0 ) return;
+		CameraComponent cam = Scene.Camera;
+		Vector3 eye = cam != null ? cam.WorldPosition : WorldPosition;
+		Vector3 ahead = cam != null ? cam.WorldRotation.Forward : Vector3.Forward;
+		float near = cam != null ? cam.ZNear + 1 : 0;
+		bool seen = cam != null && !Scene.Trace.Ray( eye, WorldPosition ).WithoutTags( "player", "clip_brush" ).Run().Hit;
+		for ( int i = puffs.Count - 1; i >= 0; i-- )
+		{
+			Puff u = puffs[i];
+			u.Age += step;
+			u.At += u.Speed * step;
+			u.Roll += u.RollSpeed * step;
+			if ( u.Age >= u.Life || (u.Fades && u.Age > 0.2f) ) { u.P.Kill(); puffs.RemoveAt( i ); continue; }
+			float t = u.Age / u.Life;
+			float size = (u.FromSize + (u.ToSize - u.FromSize) * t) * 2;
+			float alpha = u.FromAlpha + (u.ToAlpha - u.FromAlpha) * t;
+			float far = (u.At - eye).Dot( ahead );
+			if ( u.Fades )
+			{
+				alpha *= Math.Clamp( (far - 16) / 48, 0, 1 );
+				if ( !seen ) alpha = 0;
+			}
+			Vector3 at = u.At;
+			// just past where the camera starts to see, and as much smaller, looks the same, and nothing is in front of it there
+			if ( u.OnTop && near > 0 && far > near ) { at = eye + (at - eye) * (near / far); size *= near / far; }
+			u.P.Position = at;
+			u.P.Size = new Vector3( size, size, size );
+			u.P.Alpha = alpha;
+			u.P.Angles = new Angles( 0, 0, u.Roll );
+		}
+	}
+
+	protected override void OnDisabled()
+	{
+		for ( int i = 0; i < bits.Count; i++ ) bits[i].P.Kill();
+		for ( int i = 0; i < puffs.Count; i++ ) puffs[i].P.Kill();
+		bits.Clear();
+		puffs.Clear();
+		base.OnDisabled();
+	}
+
+	/// <summary>One step of a spark's flight.</summary>
+	void Move( Bit b, float step )
+	{
+		if ( b.Speed == Vector3.Zero ) return;
+		b.Speed.z -= (b.Big ? 800 : 400) * step;
+		Vector3 to = b.At + b.Speed * step;
+		if ( b.Big && Crosses( b.At, to ) )
+		{
+			SceneTraceResult hit = Wall( b.At, to );
+			if ( hit.Hit )
+			{
+				b.At += b.Speed * ((hit.Fraction - 0.01f) * step);
+				// it comes to rest on a floor, and with no speed it has no length left to draw
+				if ( hit.Normal.z >= 0.5f && MathF.Abs( b.Speed.z ) <= 48 ) { b.Speed = Vector3.Zero; return; }
+				b.Speed -= hit.Normal * (b.Speed.Dot( hit.Normal ) * 2);
+				b.Speed *= Game.Random.Float( 0.2f, 0.4f );
+				return;
+			}
+		}
+		b.At = to;
+	}
+
+	bool Crosses( Vector3 from, Vector3 to )
+	{
+		for ( int i = 0; i < wallNormals.Count; i++ )
+		{
+			float a = from.Dot( wallNormals[i] ) - wallDistances[i];
+			float z = to.Dot( wallNormals[i] ) - wallDistances[i];
+			if ( a >= -0.01f && (a > 0.01f) != (z > 0.01f) ) return true;
+		}
+		return false;
+	}
+
+	/// <summary>Source looks for walls once per burst, along the paths of six sparks of middling speed.</summary>
+	void FindWalls( Vector3 at )
+	{
+		wallNormals.Clear();
+		wallDistances.Clear();
+		FindWall( at, Vector3.Forward );
+		FindWall( at, Vector3.Backward );
+		FindWall( at, Vector3.Left );
+		FindWall( at, Vector3.Right );
+		FindWall( at, Vector3.Up );
+		FindWall( at, Vector3.Down );
+	}
+
+	void FindWall( Vector3 at, Vector3 way )
+	{
+		for ( int i = 1; i <= 8; i++ )
+		{
+			Vector3 to = at + way * (182 * 0.25f);
+			to.z -= 800 * 0.25f * 0.5f * (0.25f * i) * (0.25f * i);
+			SceneTraceResult hit = Wall( at, to );
+			if ( hit.Hit )
+			{
+				wallNormals.Add( hit.Normal );
+				wallDistances.Add( hit.HitPosition.Dot( hit.Normal ) );
+				return;
+			}
+			at = to;
+		}
+	}
+
+	/// <summary>The first of the map's own walls on a line: Source's sparks go through props.</summary>
+	SceneTraceResult Wall( Vector3 from, Vector3 to )
+	{
+		SceneTrace trace = Scene.Trace.Ray( from, to ).WithoutTags( "player", "clip_brush" );
+		SceneTraceResult hit = trace.Run();
+		for ( int i = 0; i < 4 && hit.Hit && hit.GameObject != null && hit.Collider is ModelCollider; i++ )
+		{
+			trace = trace.IgnoreGameObject( hit.GameObject );
+			hit = trace.Run();
+		}
+		return hit;
 	}
 }

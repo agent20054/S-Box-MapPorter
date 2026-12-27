@@ -889,23 +889,31 @@ static class Baker
 				float SN( string key, float def ) => float.TryParse( K( key ), System.Globalization.NumberStyles.Float, Inv, out var f ) ? f : def;
 				var sparkFlags = (int)SN( "spawnflags", 0 );
 				var sgo = GameObject( name, origin, FromAngles( ang.X, ang.Y, ang.Z ) );
-				AddComponent( sgo, Component( "MpPrtSpark", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", (sparkFlags & 64) != 0), ("MaxDelay", SN( "MaxDelay", 0 )), ("Magnitude", SN( "Magnitude", 1 )),
-					("TrailLength", SN( "TrailLength", 1 )), ("Glow", (sparkFlags & 128) != 0), ("Directional", (sparkFlags & 512) != 0), ("SparkSound", (sparkFlags & 256) != 0 ? "" : sounds.Get( "DoSpark" )) ) );
-				var bits = GameObject( "sparks", Vector3.Zero, Quaternion.Identity );
-				AddComponent( bits, Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", 600), ("Lifetime", 1), ("StartVelocity", 0), ("ApplyColor", true), ("ApplyAlpha", true),
-					("Alpha", OverLife( t => 1 - t, 1 )), ("Tint", "1,1,1,1"), ("ApplyShape", false), ("Force", true), ("ForceDirection", "0,0,-600"), ("ForceScale", 1), ("ForceSpace", "World"),
-					("Collision", false) ) ); // Source's only stop at the world's own walls, not at props, and most are gone within a fifth of a second
-				AddComponent( bits, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( spark.Png )), ("Scale", 1), ("Additive", true), ("Lighting", false), ("Shadows", false), ("Opaque", false),
-					("FogStrength", 1), ("VelocityStretch", true), ("StretchTime", 0.0175f * SN( "TrailLength", 1 )) ) );
-				AddChild( sgo, bits );
-				if ( mats.SpriteTexture( "effects/yellowflare", true ) is { } flare )
+				var maker = Component( "MpPrtSpark", ("TargetName", K( "targetname" ) ?? ""), ("StartOn", (sparkFlags & 64) != 0), ("MaxDelay", SN( "MaxDelay", 0 )), ("Magnitude", (int)SN( "Magnitude", 1 )),
+					("TrailLength", (int)SN( "TrailLength", 1 )), ("Directional", (sparkFlags & 512) != 0), ("SparkSound", (sparkFlags & 256) != 0 ? "" : sounds.Get( "DoSpark" )), ("OnSpark", Outputs( e, "OnSpark" )),
+					("TrailAspect", (float)spark.W / spark.H) );
+				// what FX_ElectricSpark draws, each with its own picture; MpPrtSpark moves the particles and sets how they look
+				void Drawn( string slot, string png, int most, bool additive, bool stretch )
 				{
-					var flash = GameObject( "flash", Vector3.Zero, Quaternion.Identity );
-					var flashSprite = Component( "Sandbox.SpriteRenderer", ("Sprite", SpriteJson( flare.Png )), ("Size", "16,16"), ("Color", "1,1,1,1"), ("Additive", true), ("Lighting", false), ("Shadows", false), ("Opaque", false) );
-					flashSprite["__enabled"] = false;
-					AddComponent( flash, flashSprite );
-					AddChild( sgo, flash );
+					var dgo = GameObject( slot.ToLowerInvariant(), Vector3.Zero, Quaternion.Identity );
+					var effect = Component( "Sandbox.ParticleEffect", ("__version", 3), ("MaxParticles", most), ("Lifetime", 1), ("StartVelocity", 0), ("ApplyColor", false), ("ApplyAlpha", false), ("ApplyShape", false),
+						("ApplyRotation", false), ("Force", false), ("Collision", false) );
+					AddComponent( dgo, effect );
+					// a second of travel is the ribbon's whole length, so a particle's velocity says how long it is
+					AddComponent( dgo, Component( "Sandbox.ParticleSpriteRenderer", ("__version", 2), ("Sprite", SpriteJson( png )), ("Scale", 1), ("Additive", additive), ("Lighting", false), ("Shadows", false), ("Opaque", false),
+						("FogStrength", 1), ("VelocityStretch", stretch), ("StretchTime", 1) ) );
+					AddChild( sgo, dgo );
+					maker[slot] = new JsonObject { ["_type"] = "component", ["component_id"] = effect["__guid"]!.GetValue<string>(), ["go"] = dgo["__guid"]!.GetValue<string>(), ["component_type"] = "ParticleEffect" };
 				}
+				Drawn( "Trails", spark.Png, 600, true, true );
+				if ( mats.SpriteTexture( "effects/yellowflare_noz", true ) is { } flare ) Drawn( "Flares", flare.Png, 32, true, false );
+				if ( mats.SpriteTexture( "particle/particle_noisesphere", false ) is { } dust ) Drawn( "Smoke", dust.Png, 16, false, false );
+				if ( (sparkFlags & 128) != 0 && mats.SpriteTexture( "sprites/glow01", true ) is { } halo )
+				{
+					Drawn( "Glow", halo.Png, 16, true, false );
+					maker["GlowSize"] = halo.W * 1.5f;
+				}
+				AddComponent( sgo, maker );
 				if ( K( "parentname" ) is { Length: > 0 } sparkParent ) parented.Add( (sgo, sparkParent, origin) );
 				AddChild( entGo, sgo );
 				particleCount++;

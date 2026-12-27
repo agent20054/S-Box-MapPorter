@@ -422,11 +422,22 @@ writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does th
   model, and sets the bones each frame. Limbs keep their own length, and in a standing pose the feet are put at GMod's height.
 - The rider is pinned on their own machine only. Other machines show the pose for any player who stands exactly on the seat, so
   nothing has to be sent. The Use key lets them out, back where they came from, and then `PlayerOff` fires (maps often teleport from there).
-- `env_bubbles` follows FizzEffect, `env_embers` follows C_Embers. `env_spark` follows FX_ElectricSpark's counts, lives and speeds of
-  the short sparks; the speed of the few long ones is an estimate.
+- `env_bubbles` follows FizzEffect, `env_embers` follows C_Embers.
 - `fademaxdist` on prop entities: hidden beyond that distance. Source fades them out before it; here they go at once. Map makers use a
   distance of 1 to hide a prop (such as the pod's own model) for good.
 - `func_occluder` changes nothing you can see: it saves drawing props behind a wall, and s&box's own occlusion culling does that for everything.
 - `info_node_hint` with a cover hint (100, 101) becomes an empty object tagged `npc_cover`.
 - An unnamed `info_target`, an `ai_goal_*` without an actor and a decal further than 16 units from any surface do nothing in Source
   either, and are no longer listed as missing.
+
+## v147 (2026-12-27): sparks as Source draws them
+
+- `MpPrtSpark` copies Valve's published Source SDK 2013: `CEnvSpark` (when it sparks, OnSpark, SparkOnce turning it off), `FX_ElectricSpark` (counts,
+  directions, speeds, lives, widths, lengths, the two flares, the smoke), `CTrailParticles` (each ribbon starts at the spark and is speed x length x life left,
+  never wider than long, at full brightness) and `CParticleCollision` (gravity 800/400, the big sparks bounce off walls found at the burst and keep 0.2-0.4 of
+  their speed). Nothing is estimated.
+- The script moves the particles and pauses the `ParticleEffect`s: a running one works out each particle's life again from its own Lifetime every step, so a life
+  set by script is lost (v146's sparks all lived a second). s&box's velocity stretch draws the ribbon behind the particle, from its velocity x StretchTime;
+  a particle's Size is its whole width times the picture's width/height.
+- The flares are drawn over everything while the spark is in sight, like Source's no-depth material: moved to
+  just past the camera's near plane, and made as much smaller.

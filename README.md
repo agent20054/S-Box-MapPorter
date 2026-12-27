@@ -43,13 +43,11 @@ If the map came with its own `materials`, `models` or `sound` folders, keep them
 
 MapPorter looks in the folder above `maps` for anything the map needs. You can drag the whole `my_map` folder onto the exe too.
 
-## Why you convert twice
+## The lighting comes from GMod
 
-GMod's lighting is stored as a picture wrapped around the map (a lightmap). s&box decides for itself how that picture must be
-laid out, and only does so when it opens the map. So the first conversion gives s&box the map, s&box saves its layout when you
-open it, and the second conversion paints GMod's light into that layout.
-
-You need to do this once per map. Do it again if the lighting turns patchy after you convert with a newer MapPorter.
+MapPorter copies the light that was compiled into the GMod map, together with its reflections and glows, and draws it the way
+Garry's Mod does. There is nothing to bake in s&box, so you only convert once. A map you converted before v142 has to be
+converted again to get this lighting.
 
 ## Command line
 
@@ -90,7 +88,7 @@ You only need these if MapPorter doesn't find something, or finds the wrong one.
 |---|---|---|
 | `--project <folder>` | The s&box project to write to: the folder with the `.sbproj` file in it. Used by `bake` and `props`. | It asks. When you give a command, it uses the last project you picked, or your only project. |
 | `--gmod <folder>` | Your Garry's Mod install: the `GarrysMod` folder that contains `garrysmod`. | Found through Steam. |
-| `--sbox <folder>` | Your s&box install: the folder with `sbox-dev.exe`. MapPorter reads the saved lightmap layout from it. | Found through Steam. |
+| `--sbox <folder>` | Your s&box install: the folder with `sbox-dev.exe`. MapPorter finds it by itself. | Found through Steam. |
 | `--workshop <folder>` | The folder with your GMod Workshop addons, normally `steamapps/workshop/content/4000`. | Taken from the Steam library Garry's Mod is in. |
 
 ### Extra content
@@ -110,7 +108,6 @@ These are for `bake`.
 |---|---|---|
 | `--no-color-correction` | Leaves out the map's own colour grading, as Garry's Mod does when its colour correction video setting is off. | The colours are graded, as the map's author made them. |
 | `--no-normal-flip` | Leaves the green channel of normal maps as it is. Try it if bumps look like dents. | The channel is flipped, because Source and s&box read it in opposite ways. |
-| `--lightmap-uvs <file>` | Uses this saved lightmap layout file (`mapporter_lm_<map>.txt`) instead of looking for it. | The newest one in s&box's `data` folder is used. |
 
 ### Choosing maps and saving a report
 
@@ -169,7 +166,8 @@ Check what `pack` would put in the `.gma`:
 ## What gets converted
 
 - **World:** brushes, displacements (terrain), overlays, decals, collision and the 3D skybox.
-- **Lighting:** the map's own lightmaps, the light on props, players and moving objects, fog, and lights that switch on and off.
+- **Lighting:** the map's own lightmaps, the light on props, players and moving objects, shine and reflections, mirrors, light cones,
+  fog, and lights that switch on and off.
 - **Materials and models:** textures, normal maps, reflections, glowing and see-through surfaces, scrolling textures, skins and
   model animations.
 - **Things that work:** doors, lifts, buttons, triggers, trains, ladders, teleports and most map logic.
@@ -189,7 +187,8 @@ to them directly, but conditions in the script, such as "admins only", are lost.
 
 | Problem | What to do |
 |---|---|
-| The lighting is patchy | Open the scene in s&box, let it load, and convert again. The report should then say `lightmap layout from s&box`. If it says `lightmap layout predicted`, MapPorter didn't find s&box's file: pass `--sbox`. |
+| The lighting is patchy, or looks different from GMod | Convert the map again with v142 or newer. |
+| Colours or glows go missing in the editor after you stop playing | That is the editor's own view. They are still there when you play. Close the map's tab and open it again. |
 | Doors and buttons don't work with your gamemode | Maps converted before v132 use component names that a gamemode may use too. Convert them again. |
 | Pink or missing textures, missing models | Run `scan`. It lists what is missing and where it is used. Subscribe to the addons the map needs, or pass their folder with `--content`. |
 | You added an addon and nothing changed | Garry's Mod may not have downloaded it yet. If it is in Garry's Mod's own folder, use `--reindex`. |

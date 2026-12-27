@@ -75,7 +75,7 @@ if ( command == "bake" )
 {
 	// s&box's data folder holds the lightmap layout it saved when the map was first opened
 	sboxDir ??= SboxInstall.Find( gmod );
-	Console.WriteLine( sboxDir is null ? "Couldn't find s&box: pass --sbox \"<s&box folder>\", or the lighting stays patchy." : $"s&box: {sboxDir}" );
+	if ( sboxDir is not null ) Console.WriteLine( $"s&box: {sboxDir}" );
 }
 
 var lines = new List<string>();

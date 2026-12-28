@@ -441,3 +441,19 @@ writes GMod's data, `MpPrtGmod.csx` loads it and `mapporter_gmod.shader` does th
   a particle's Size is its whole width times the picture's width/height.
 - The flares are drawn over everything while the spark is in sight, like Source's no-depth material: moved to
   just past the camera's near plane, and made as much smaller.
+
+## v148 (2026-12-28): invisible walls in doorways, sunlight indoors
+
+- **A brush is only solid when its contents say so** (`BspWorld.StopsBodies`: solid, window, grate, moveable, player clip). MapPorter gave every
+  world brush collision. Mappers put a light blocker (`CONTENTS_OPAQUE`, 0x80) in the doorway of a sliding door: vrad and NPCs' sight stop at it,
+  players walk through. Once the door was open, that brush was still in the way.
+- **NPC clips** stop NPCs only: they are now a `NavMeshArea` that blocks the navigation mesh, over the brush's box, without collision.
+- **Light on models went through func_detail.** `TraceSolid` followed the BSP tree only, and vbsp doesn't cut the tree along func_detail: those
+  brushes are just listed in the open leaves around them. A house made of func_detail let the sun in, so a player had the same light on a dark
+  staircase as in the street. The trace now tests the brushes listed in each leaf it passes (the engine's `CM_ClipBoxToBrush`), and
+  displacements, kept in a tree of boxes. Lights, cubemaps, light cones and ladders all use this trace.
+- A probe inside a func_detail wall takes the light of its open neighbours, and such a spot no longer counts as one people can stand at.
+- **What GMod itself does:** the ambient light is stored per leaf. A map made mostly of func_detail has huge leaves, so indoors players
+  keep a little of the sky's light, in GMod too.
+- The edges of the sun's shadows make the light on players harder to fit in the same number of probes: on average it is 1 to 4 of 255 off
+  from what the engine's rules give.

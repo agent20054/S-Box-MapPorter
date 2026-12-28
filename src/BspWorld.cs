@@ -21,8 +21,12 @@ sealed class BspWorld
 	public readonly record struct Overlay( int TexInfo, float U0, float U1, float V0, float V1, Vector3[] UvPoints, Vector3 Origin, Vector3 Normal, Vector3 BasisU );
 	public Overlay[] Overlays = [];
 
+	/// <summary>What stops a player (the engine's MASK_PLAYERSOLID, without monsters), and monster clips, which stop NPCs. A brush
+	/// with none of these is only there for vrad or for what NPCs see, such as a light blocker in a doorway.</summary>
+	public const int StopsBodies = CONTENTS_SOLID | CONTENTS_WINDOW | CONTENTS_GRATE | CONTENTS_MOVEABLE | CONTENTS_PLAYERCLIP | CONTENTS_MONSTERCLIP;
+
 	public const int SURF_SKY2D = 0x2, SURF_SKY = 0x4, SURF_WARP = 0x8, SURF_TRANS = 0x10, SURF_TRIGGER = 0x40, SURF_NODRAW = 0x80, SURF_HINT = 0x100, SURF_SKIP = 0x200;
-	public const int CONTENTS_SOLID = 0x1, CONTENTS_WINDOW = 0x2, CONTENTS_GRATE = 0x8, CONTENTS_SLIME = 0x10, CONTENTS_WATER = 0x20, CONTENTS_PLAYERCLIP = 0x10000, CONTENTS_MONSTERCLIP = 0x20000, CONTENTS_DETAIL = 0x8000000, CONTENTS_AREAPORTAL = 0x8000, CONTENTS_ORIGIN = 0x1000000;
+	public const int CONTENTS_SOLID = 0x1, CONTENTS_WINDOW = 0x2, CONTENTS_GRATE = 0x8, CONTENTS_SLIME = 0x10, CONTENTS_WATER = 0x20, CONTENTS_PLAYERCLIP = 0x10000, CONTENTS_MONSTERCLIP = 0x20000, CONTENTS_DETAIL = 0x8000000, CONTENTS_OPAQUE = 0x80, CONTENTS_MOVEABLE = 0x4000, CONTENTS_AREAPORTAL = 0x8000, CONTENTS_ORIGIN = 0x1000000;
 
 	public Plane[] Planes = [];
 	public TexInfo[] TexInfos = [];
@@ -211,72 +215,200 @@ sealed class BspWorld
 		return -1 - n;
 	}
 
-	/// <summary>How far along a→b (0..1) the line first enters solid world (opaque brushes, func_detail included); 1 when clear.</summary>
-	public float TraceSolid( Vector3 a, Vector3 b ) => Models.Length == 0 ? 1 : Trace( Models[0].HeadNode, 0, 1, a, b );
+	/// <summary>What stops light on its way to a model.</summary>
+	const int Opaque = CONTENTS_SOLID | CONTENTS_OPAQUE;
+	// the engine stops this far in front of a surface (DIST_EPSILON)
+	const float Skin = 1 / 32f;
 
-	float Trace( int node, float f1, float f2, Vector3 p1, Vector3 p2 )
+	/// <summary>How far along a→b (0..1) the line first enters solid world (opaque brushes, func_detail included, and
+	/// displacements); 1 when clear.</summary>
+	public float TraceSolid( Vector3 a, Vector3 b ) => TraceSolid( a, b, out _ );
+
+	/// <summary>The same, with the brush side the line came in through (-1 for a displacement, or a line that starts in a brush).</summary>
+	float TraceSolid( Vector3 a, Vector3 b, out int side )
 	{
+		side = -1;
+		if ( Models.Length == 0 ) return 1;
+		var best = 1f;
+		Trace( Models[0].HeadNode, 0, 1, a, b, a, b, ref best, ref side );
+		if ( best > 0 && TraceDisplacements( a, b, best ) is var d && d < best ) { best = d; side = -1; }
+		return best;
+	}
+
+	/// <summary>Goes through the leaves along p1→p2, nearest first, and tests the brushes listed in each one against the whole
+	/// line, as the engine does. The tree alone isn't enough: vbsp doesn't cut it along func_detail brushes, which only
+	/// stand in the lists of the open leaves around them.</summary>
+	void Trace( int node, float f1, float f2, Vector3 p1, Vector3 p2, Vector3 a, Vector3 b, ref float best, ref int side )
+	{
+		if ( f1 >= best ) return;
 		if ( node < 0 )
 		{
 			var leaf = -1 - node;
-			return leaf < leafContents.Length && (leafContents[leaf] & CONTENTS_SOLID) != 0 ? f1 : 1;
+			if ( leaf >= leafs.Length ) return;
+			var (first, count) = leafs[leaf];
+			for ( var i = first; i < first + count && i < leafBrushes.Length; i++ ) Clip( leafBrushes[i], a, b, ref best, ref side );
+			// solid without a brush: nothing to test, so it starts where the leaf does
+			if ( (leafContents[leaf] & CONTENTS_SOLID) != 0 && best > f2 ) { best = f1; side = -1; }
+			return;
 		}
-		if ( node >= nodes.Length ) return 1;
+		if ( node >= nodes.Length ) return;
 		var pl = Planes[nodes[node].Plane];
 		float d1 = Vector3.Dot( pl.Normal, p1 ) - pl.Dist, d2 = Vector3.Dot( pl.Normal, p2 ) - pl.Dist;
-		if ( d1 >= 0 && d2 >= 0 ) return Trace( nodes[node].Child0, f1, f2, p1, p2 );
-		if ( d1 < 0 && d2 < 0 ) return Trace( nodes[node].Child1, f1, f2, p1, p2 );
+		if ( d1 >= 0 && d2 >= 0 ) { Trace( nodes[node].Child0, f1, f2, p1, p2, a, b, ref best, ref side ); return; }
+		if ( d1 < 0 && d2 < 0 ) { Trace( nodes[node].Child1, f1, f2, p1, p2, a, b, ref best, ref side ); return; }
 		var frac = d1 / (d1 - d2);
 		var mid = p1 + (p2 - p1) * frac;
 		var fm = f1 + (f2 - f1) * frac;
 		int near = d1 >= 0 ? nodes[node].Child0 : nodes[node].Child1, far = d1 >= 0 ? nodes[node].Child1 : nodes[node].Child0;
-		var r = Trace( near, f1, fm, p1, mid );
-		return r < 1 ? r : Trace( far, fm, f2, mid, p2 );
+		Trace( near, f1, fm, p1, mid, a, b, ref best, ref side );
+		Trace( far, fm, f2, mid, p2, a, b, ref best, ref side );
+	}
+
+	/// <summary>The engine's CM_ClipBoxToBrush for a line.</summary>
+	void Clip( int brush, Vector3 a, Vector3 b, ref float best, ref int side )
+	{
+		if ( brush >= Brushes.Length ) return;
+		var br = Brushes[brush];
+		if ( (br.Contents & Opaque) == 0 || br.NumSides == 0 ) return;
+		float enter = -1, leave = 1; var into = -1; var starts = true;
+		for ( var k = br.FirstSide; k < br.FirstSide + br.NumSides; k++ )
+		{
+			var pl = Planes[BrushSides[k].Plane];
+			float d1 = Vector3.Dot( pl.Normal, a ) - pl.Dist, d2 = Vector3.Dot( pl.Normal, b ) - pl.Dist;
+			if ( d1 > 0 ) { if ( d2 > 0 ) return; starts = false; }
+			else if ( d2 <= 0 ) continue;
+			if ( d1 > d2 )
+			{
+				var f = MathF.Max( 0, (d1 - Skin) / (d1 - d2) );
+				if ( f > enter ) { enter = f; into = k; }
+			}
+			else leave = MathF.Min( leave, (d1 + Skin) / (d1 - d2) );
+		}
+		if ( starts ) { best = 0; side = -1; }
+		else if ( enter < leave && enter >= 0 && enter < best ) { best = enter; side = into; }
+	}
+
+	/// <summary>Whether a point is inside solid world: a solid leaf, or a brush (func_detail) that stands in an open one.</summary>
+	public bool InSolid( Vector3 p )
+	{
+		var leaf = LeafAt( p );
+		if ( leaf < 0 || leaf >= leafs.Length ) return true;
+		if ( (leafContents[leaf] & CONTENTS_SOLID) != 0 ) return true;
+		var (first, count) = leafs[leaf];
+		for ( var i = first; i < first + count && i < leafBrushes.Length; i++ )
+		{
+			if ( leafBrushes[i] >= Brushes.Length ) continue;
+			var br = Brushes[leafBrushes[i]];
+			if ( (br.Contents & CONTENTS_SOLID) == 0 || br.NumSides == 0 ) continue;
+			var inside = true;
+			for ( var k = br.FirstSide; k < br.FirstSide + br.NumSides && inside; k++ )
+			{
+				var pl = Planes[BrushSides[k].Plane];
+				inside = Vector3.Dot( pl.Normal, p ) - pl.Dist < -Skin;
+			}
+			if ( inside ) return true;
+		}
+		return false;
+	}
+
+	/// <summary>Displacement triangles in a tree of boxes: a leaf has Count triangles from First, a branch its halves at First and First + 1.</summary>
+	(Vector3 Mins, Vector3 Maxs, int First, int Count)[]? dispTree;
+	(Vector3 A, Vector3 B, Vector3 C)[] dispTris = [];
+	readonly object dispLock = new();
+
+	void BuildDisplacements()
+	{
+		lock ( dispLock )
+		{
+			if ( dispTree is not null ) return;
+			var tris = new List<(Vector3 A, Vector3 B, Vector3 C)>();
+			for ( var i = 0; i < DispInfos.Length; i++ )
+				foreach ( var q in BrushGeometry.Displacement( this, i ) )
+					for ( var k = 2; k < q.Points.Count; k++ ) tris.Add( (q.Points[0], q.Points[k - 1], q.Points[k]) );
+			var all = tris.ToArray();
+			var tree = new List<(Vector3 Mins, Vector3 Maxs, int First, int Count)> { default };
+			void Split( int at, int first, int count )
+			{
+				Vector3 lo = new( float.MaxValue ), hi = new( float.MinValue );
+				for ( var i = first; i < first + count; i++ )
+				{
+					lo = Vector3.Min( lo, Vector3.Min( all[i].A, Vector3.Min( all[i].B, all[i].C ) ) );
+					hi = Vector3.Max( hi, Vector3.Max( all[i].A, Vector3.Max( all[i].B, all[i].C ) ) );
+				}
+				if ( count <= 4 ) { tree[at] = (lo, hi, first, count); return; }
+				var size = hi - lo;
+				var axis = size.X >= size.Y && size.X >= size.Z ? 0 : size.Y >= size.Z ? 1 : 2;
+				Array.Sort( all, first, count, Comparer<(Vector3 A, Vector3 B, Vector3 C)>.Create( ( x, y ) => (x.A[axis] + x.B[axis] + x.C[axis]).CompareTo( y.A[axis] + y.B[axis] + y.C[axis] ) ) );
+				var child = tree.Count;
+				tree.Add( default ); tree.Add( default );
+				tree[at] = (lo, hi, child, 0);
+				Split( child, first, count / 2 );
+				Split( child + 1, first + count / 2, count - count / 2 );
+			}
+			if ( all.Length > 0 ) Split( 0, 0, all.Length );
+			dispTris = all;
+			Volatile.Write( ref dispTree, all.Length > 0 ? tree.ToArray() : [] );
+		}
+	}
+
+	/// <summary>How far along a→b the line hits a displacement, or `best` when it doesn't before that.</summary>
+	float TraceDisplacements( Vector3 a, Vector3 b, float best )
+	{
+		if ( Volatile.Read( ref dispTree ) is null ) BuildDisplacements();
+		var tree = dispTree!;
+		if ( tree.Length == 0 ) return best;
+		var way = b - a;
+		Span<int> stack = stackalloc int[64];
+		var n = 1;
+		stack[0] = 0;
+		while ( n > 0 )
+		{
+			var (lo, hi, first, count) = tree[stack[--n]];
+			float enter = 0, leave = best;
+			for ( var k = 0; k < 3; k++ )
+			{
+				if ( MathF.Abs( way[k] ) < 1e-6f ) { if ( a[k] < lo[k] || a[k] > hi[k] ) leave = -1; continue; }
+				float t1 = (lo[k] - a[k]) / way[k], t2 = (hi[k] - a[k]) / way[k];
+				enter = MathF.Max( enter, MathF.Min( t1, t2 ) );
+				leave = MathF.Min( leave, MathF.Max( t1, t2 ) );
+			}
+			if ( enter > leave ) continue;
+			if ( count == 0 ) { stack[n++] = first; stack[n++] = first + 1; continue; }
+			for ( var i = first; i < first + count; i++ )
+			{
+				Vector3 e1 = dispTris[i].B - dispTris[i].A, e2 = dispTris[i].C - dispTris[i].A;
+				var h = Vector3.Cross( way, e2 );
+				var det = Vector3.Dot( e1, h );
+				if ( MathF.Abs( det ) < 1e-9f ) continue;
+				var s = a - dispTris[i].A;
+				var u = Vector3.Dot( s, h ) / det;
+				if ( u < 0 || u > 1 ) continue;
+				var q = Vector3.Cross( s, e1 );
+				var v = Vector3.Dot( way, q ) / det;
+				if ( v < 0 || u + v > 1 ) continue;
+				var t = Vector3.Dot( e2, q ) / det;
+				if ( t >= 0 && t < best ) best = t;
+			}
+		}
+		return best;
 	}
 
 	/// <summary>Whether a ray from p along dir reaches the sky (the brush it hits has a sky side facing it), as the
 	/// engine tests the sun (emit_skylight) for models.</summary>
 	public bool SeesSky( Vector3 p, Vector3 dir )
 	{
-		var end = p + dir * 65536;
-		var f = TraceSolid( p, end );
-		if ( f >= 1 ) return false;
-		var hit = p + (end - p) * f;
-		var inside = hit + dir * 0.5f;
-		var leaf = LeafAt( inside );
-		if ( leaf < 0 || leaf >= leafs.Length ) return false;
-		var (first, count) = leafs[leaf];
-		var best = float.MaxValue; var sky = false;
-		for ( var i = 0; i < count; i++ )
-		{
-			var br = Brushes[leafBrushes[first + i]];
-			var inBrush = true; var entry = float.MaxValue; var entrySky = false;
-			for ( var k = 0; k < br.NumSides && inBrush; k++ )
-			{
-				var side = BrushSides[br.FirstSide + k];
-				var pl = Planes[side.Plane];
-				var d = Vector3.Dot( pl.Normal, inside ) - pl.Dist;
-				if ( d > 0.1f ) inBrush = false;
-				// the side the ray came in through faces against it and is nearest the hit
-				else if ( Vector3.Dot( pl.Normal, dir ) < 0 && -d < entry )
-				{
-					entry = -d;
-					var ti = side.TexInfo;
-					entrySky = ti >= 0 && ti < TexInfos.Length && (TexInfos[ti].Flags & (SURF_SKY | SURF_SKY2D)) != 0;
-				}
-			}
-			if ( inBrush && entry < best ) { best = entry; sky = entrySky; }
-		}
-		return sky;
+		if ( TraceSolid( p, p + dir * 65536, out var side ) >= 1 || side < 0 ) return false;
+		var ti = BrushSides[side].TexInfo;
+		return ti >= 0 && ti < TexInfos.Length && (TexInfos[ti].Flags & (SURF_SKY | SURF_SKY2D)) != 0;
 	}
 
 	/// <summary>p, or the nearest open spot next to it when p is inside solid world (a model sunk into a wall).</summary>
 	public Vector3 OpenNear( Vector3 p )
 	{
-		if ( AreaAt( p ) >= 0 ) return p;
+		if ( !InSolid( p ) ) return p;
 		for ( var step = 8; step <= 96; step += 8 )
 			foreach ( var off in new[] { Vector3.UnitZ, Vector3.UnitX, -Vector3.UnitX, Vector3.UnitY, -Vector3.UnitY, -Vector3.UnitZ } )
-				if ( AreaAt( p + off * step ) >= 0 ) return p + off * step;
+				if ( !InSolid( p + off * step ) ) return p + off * step;
 		return p;
 	}
 

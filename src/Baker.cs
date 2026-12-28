@@ -280,16 +280,29 @@ static class Baker
 			var min = pts.Aggregate( Vector3.Min ) - new Vector3( 1 ); var max = pts.Aggregate( Vector3.Max ) + new Vector3( 1 );
 			return (Plane: f.Plane, Box: new Box( min, max ));
 		} ).ToList();
+		var passable = new Dictionary<int, int>();
 		foreach ( var bi in worldBrushes )
 		{
 			var b = world.Brushes[bi];
 			if ( (b.Contents & BspWorld.CONTENTS_AREAPORTAL) != 0 ) continue;
+			// not solid in GMod either
+			if ( (b.Contents & (BspWorld.StopsBodies | BspWorld.CONTENTS_WATER | BspWorld.CONTENTS_SLIME)) == 0 ) { passable[b.Contents] = passable.GetValueOrDefault( b.Contents ) + 1; continue; }
 			var polys = BrushGeometry.Brush( world, bi, s => !MaterialConverter.IsSkippedFace( world.MaterialOf( world.BrushSides[s].TexInfo ) ) );
 			// the brush side a displacement was made from is replaced by the displacement mesh
 			polys.RemoveAll( p => p.PlaneIndex >= 0 && dispSides.Any( d => SamePlane( world.Planes[d.Plane], world.Planes[p.PlaneIndex] ) && d.Box.Contains( p.Center ) ) );
 			if ( polys.Count == 0 ) continue;
 			var inSky = skyBrushes.Contains( bi );
 			if ( inSky || (b.Contents & (BspWorld.CONTENTS_WATER | BspWorld.CONTENTS_SLIME)) != 0 ) continue; // no collision needed: water, slime and the 3D skybox
+			// an NPC clip stops NPCs and lets players through: a hole in the navigation mesh does that
+			if ( (b.Contents & BspWorld.StopsBodies) == BspWorld.CONTENTS_MONSTERCLIP )
+			{
+				var corners = polys.SelectMany( p => p.Points ).ToList();
+				Vector3 lo = corners.Aggregate( Vector3.Min ), hi = corners.Aggregate( Vector3.Max ), mid = (lo + hi) / 2;
+				var clip = GameObject( $"npc_clip_{bi}", mid, Quaternion.Identity );
+				AddComponent( clip, Component( "Sandbox.NavMeshArea", ("IsBlocker", true), ("SceneVolume", new JsonObject { ["Type"] = "Box", ["Box"] = new JsonObject { ["Mins"] = V3( lo - mid ), ["Maxs"] = V3( hi - mid ) } }) ) );
+				AddChild( worldGo, clip );
+				continue;
+			}
 			// brushes overlap where the mapper let them; the game draws the compiled faces below, so brushes are only collision
 			// solid brushes also cast the shadows, as they block light in GMod's lighting compile; glass and grates don't
 			var opaque = (b.Contents & BspWorld.CONTENTS_SOLID) != 0 && (b.Contents & (BspWorld.CONTENTS_WINDOW | BspWorld.CONTENTS_GRATE)) == 0
@@ -303,12 +316,12 @@ static class Baker
 			var go = BrushObject( $"brush_{bi}", polys, mats, false, collisionOnly: true, castShadows: opaque && lightmapMeshes is null );
 			if ( go is null ) continue;
 			// what stops players but not rain: clip brushes, and the sky that rain falls from
-			const int Clip = BspWorld.CONTENTS_PLAYERCLIP | BspWorld.CONTENTS_MONSTERCLIP;
-			if ( (b.Contents & Clip) != 0 && (b.Contents & (BspWorld.CONTENTS_SOLID | BspWorld.CONTENTS_WINDOW | BspWorld.CONTENTS_GRATE)) == 0 ) go["Tags"] = "clip_brush";
+			if ( (b.Contents & BspWorld.CONTENTS_PLAYERCLIP) != 0 && (b.Contents & (BspWorld.CONTENTS_SOLID | BspWorld.CONTENTS_WINDOW | BspWorld.CONTENTS_GRATE)) == 0 ) go["Tags"] = "clip_brush";
 			else if ( Enumerable.Range( b.FirstSide, b.NumSides ).Any( s => world.BrushSides[s].TexInfo is >= 0 and var ti && ti < world.TexInfos.Length && (world.TexInfos[ti].Flags & (BspWorld.SURF_SKY | BspWorld.SURF_SKY2D)) != 0 ) ) go["Tags"] = "sky_brush";
 			AddChild( worldGo, go );
 			brushCount++;
 		}
+		if ( passable.Count > 0 ) w( $"  {passable.Values.Sum()} brushes left out that nothing collides with ({string.Join( ", ", passable.Select( x => $"contents 0x{x.Key:x} x{x.Value}" ))})" );
 		roots.Add( (JsonNode)worldGo );
 
 		// ---- water: every water brush becomes s&box's own water (WaterBody), with the brush's top as its level

@@ -47,7 +47,8 @@ static class AmbientProbes
 	{
 		bool Sample( Vector3 p, Vector3[] cube, int at )
 		{
-			if ( !leafAmbient.Sample( p, cube, at ) ) return false;
+			// a probe inside a func_detail wall has no light of its own, though its leaf is open
+			if ( world.InSolid( p ) || !leafAmbient.Sample( p, cube, at ) ) return false;
 			if ( cube.Length > 0 ) direct?.AddDirect( p, cube, at );
 			return true;
 		}
